@@ -14,6 +14,7 @@ export type CameraFeedStatus =
 export interface CameraPreviewState {
   sessionKey: string;
   feedStatus: CameraFeedStatus;
+  hadLiveFrame: boolean;
   dataUri: string | null;
   capturedAt: string | null;
   revision: string | null;
@@ -28,6 +29,7 @@ export function createInitialCameraPreviewState(sessionKey: string): CameraPrevi
   return {
     sessionKey,
     feedStatus: 'connecting',
+    hadLiveFrame: false,
     dataUri: null,
     capturedAt: null,
     revision: null,
@@ -63,11 +65,11 @@ export function applyCameraPreviewResponse(
     return prev;
   }
 
-  // HTTP 204: không có khung hình mới — tuyệt đối xóa ảnh cũ để không giữ nhãn "Camera trực tiếp"
+  // HTTP 204: không có khung hình mới — xóa ảnh cũ ngay; nếu đang live trước đó thì báo mất hình để cho phép kết nối lại
   if (response.status === 204) {
     return {
       ...prev,
-      feedStatus: 'connecting',
+      feedStatus: prev.hadLiveFrame ? 'stale' : 'connecting',
       dataUri: null,
       capturedAt: null,
       revision: null,
@@ -75,8 +77,9 @@ export function applyCameraPreviewResponse(
       lastFreshFrameAtMs: null,
       sameFrameSinceMs: null,
       lastSignature: null,
-      errorMessage:
-        response.errorMessage ?? 'Chưa có khung hình mới từ camera robot (HTTP 204).',
+      errorMessage: prev.hadLiveFrame
+        ? response.errorMessage ?? 'Mất tín hiệu hình ảnh từ camera robot.'
+        : response.errorMessage ?? 'Đang chờ khung hình đầu tiên từ camera robot...',
     };
   }
 
@@ -93,7 +96,7 @@ export function applyCameraPreviewResponse(
       lastSignature: null,
       errorMessage:
         response.errorMessage ??
-        `Máy chủ chưa hỗ trợ luồng preview camera cho tác vụ này (HTTP ${response.status}).`,
+        `Máy chủ chưa cung cấp luồng hình ảnh cho phiên này (HTTP ${response.status}).`,
     };
   }
 
@@ -178,6 +181,7 @@ export function applyCameraPreviewResponse(
       return {
         ...prev,
         feedStatus: 'live',
+        hadLiveFrame: true,
         dataUri: prev.dataUri ?? response.dataUri,
         lastStatus: 200,
         errorMessage: null,
@@ -187,6 +191,7 @@ export function applyCameraPreviewResponse(
     return {
       ...prev,
       feedStatus: 'live',
+      hadLiveFrame: true,
       dataUri: response.dataUri,
       capturedAt,
       revision: response.revision ?? null,
@@ -195,6 +200,21 @@ export function applyCameraPreviewResponse(
       sameFrameSinceMs: nowMs,
       lastSignature: signature,
       errorMessage: null,
+    };
+  }
+
+  if (response.status === 200 && !response.dataUri) {
+    return {
+      ...prev,
+      feedStatus: 'stale',
+      dataUri: null,
+      capturedAt: null,
+      revision: null,
+      lastStatus: 200,
+      lastFreshFrameAtMs: null,
+      sameFrameSinceMs: null,
+      lastSignature: null,
+      errorMessage: response.errorMessage ?? 'Khung hình camera không hợp lệ.',
     };
   }
 
@@ -234,19 +254,22 @@ export function evaluateCameraPreviewFreshness(
     feedStatus: 'stale',
     dataUri: null,
     lastFreshFrameAtMs: null,
-    errorMessage: 'Hình ảnh camera đã ngừng cập nhật. Đang kết nối lại...',
+    errorMessage: 'Hình ảnh camera đã ngừng cập nhật. Vui lòng thử kết nối lại.',
   };
 }
 
 export function getCameraFeedLabel(feedStatus: CameraFeedStatus, isOffline: boolean): string {
   if (isOffline || feedStatus === 'network_error') {
-    return 'Mất kết nối mạng';
+    return 'Mất kết nối camera';
   }
   if (feedStatus === 'live') {
     return 'Camera trực tiếp';
   }
   if (feedStatus === 'stale') {
-    return 'Khung hình bị đứng · Đang kết nối lại';
+    return 'Mất hình hoặc ảnh bị đứng';
+  }
+  if (feedStatus === 'unavailable_endpoint') {
+    return 'Chưa có luồng camera từ robot';
   }
   return 'Đang kết nối camera robot';
 }

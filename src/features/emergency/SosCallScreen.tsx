@@ -20,6 +20,7 @@ import {
   createSosCallController,
   MediaCallState,
   MedicalIncidentState,
+  SOS_RING_TIMEOUT_SEC,
   SOS_UNANSWERED_NOTICE,
   SosCallSnapshot,
 } from './sosCallController';
@@ -30,29 +31,35 @@ type Props = NativeStackScreenProps<RootStackParamList, 'Emergency'>;
 
 export function SosCallScreen({ route, navigation }: Props) {
   const insets = useSafeAreaInsets();
-  const { mapId, xM, yM, roomCode, roomName } = route.params || {};
+  const { mapId, xM, yM, roomName } = route.params || {};
 
   const [callSeconds, setCallSeconds] = useState(0);
+  const [nowTickMs, setNowTickMs] = useState(() => Date.now());
 
   // Stable operationKey cho một lần mở màn hình SOS (giữ nguyên khi bấm Thử lại)
   const operationKeyRef = useRef<string>(generateUuid());
   const controllerRef = useRef<ReturnType<typeof createSosCallController> | null>(null);
 
-  // Tọa độ định vị thực tế
+  // Tọa độ định vị thực tế (giữ nguyên giá trị hợp lệ bằng 0)
   const hasValidCoords =
-    typeof xM === 'number' && !isNaN(xM) && typeof yM === 'number' && !isNaN(yM);
+    typeof xM === 'number' && Number.isFinite(xM) && typeof yM === 'number' && Number.isFinite(yM);
 
   const [snapshot, setSnapshot] = useState<SosCallSnapshot>(() => ({
     incidentState: 'INITIALIZING',
     callState: 'WAITING_STAFF',
     incidentId: null,
+    alertId: null,
+    incidentMapId: null,
     robotId: apiClient.getRobotId(),
     mediaSessionId: null,
     sosRoutingStatus: null,
+    sosResponderAccountId: null,
     errorMessage: null,
     unansweredNotice: null,
     isRingingSession: false,
     isRetrying: false,
+    ringDeadlineAtMs: null,
+    autoReturnAtMs: null,
     operationKey: operationKeyRef.current,
     apiLogs: {
       lastCall: 'POST /api/v1/pi/incidents/sos',
@@ -61,17 +68,24 @@ export function SosCallScreen({ route, navigation }: Props) {
       latencyMs: 0,
     },
   }));
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
 
   const {
     incidentState,
     callState,
     incidentId,
+    alertId,
+    incidentMapId,
     mediaSessionId,
     sosRoutingStatus,
+    sosResponderAccountId,
     errorMessage,
     unansweredNotice,
     isRingingSession,
     isRetrying,
+    ringDeadlineAtMs,
+    autoReturnAtMs,
     apiLogs,
   } = snapshot;
 
@@ -80,9 +94,7 @@ export function SosCallScreen({ route, navigation }: Props) {
 
   // Điều khiển vòng đời SOS: gửi 1 lần, theo dõi SSE + poll, tự quay về bản đồ nếu hết chuông
   useEffect(() => {
-    const desc = roomCode
-      ? `Bệnh nhân gọi cấp cứu SOS tại sảnh (${roomCode})`
-      : 'Bệnh nhân yêu cầu trợ giúp y tế khẩn cấp tại trạm Robot';
+    const desc = 'Bệnh nhân yêu cầu trợ giúp y tế khẩn cấp tại trạm Robot';
 
     const controller = createSosCallController({
       operationKey: operationKeyRef.current,
@@ -111,7 +123,15 @@ export function SosCallScreen({ route, navigation }: Props) {
       },
       onStateChange: setSnapshot,
       onNavigateBackToMap: () => {
-        navigation.navigate('Home');
+        const current = snapshotRef.current;
+        navigation.navigate('Home', {
+          showMap: true,
+          sosReturnNotice:
+            current.callState === 'RING_TIMED_OUT'
+              ? current.unansweredNotice || SOS_UNANSWERED_NOTICE
+              : undefined,
+          sosReturnAt: Date.now(),
+        });
       },
     });
 
@@ -125,16 +145,25 @@ export function SosCallScreen({ route, navigation }: Props) {
       }
       controller.dispose();
     };
-  }, [hasValidCoords, mapId, navigation, roomCode, xM, yM]);
+  }, [hasValidCoords, mapId, navigation, xM, yM]);
 
-  // Timer đếm giây mở màn hình SOS
+  // Timer đếm giây mở màn hình SOS & đếm ngược tự quay lại bản đồ
   useEffect(() => {
-    if (callState === 'RING_TIMED_OUT') return;
+    const shouldIncrementCall = callState !== 'RING_TIMED_OUT' && callState !== 'ENDED';
+    const shouldTickCountdown =
+      callState === 'WAITING_STAFF' ||
+      callState === 'RING_TIMED_OUT' ||
+      autoReturnAtMs !== null;
+    if (!shouldIncrementCall && !shouldTickCountdown) return;
+
     const timer = setInterval(() => {
-      setCallSeconds((prev) => prev + 1);
+      setNowTickMs(Date.now());
+      if (shouldIncrementCall) {
+        setCallSeconds((prev) => prev + 1);
+      }
     }, 1000);
     return () => clearInterval(timer);
-  }, [callState]);
+  }, [autoReturnAtMs, callState]);
 
   const sendSosRequest = () => {
     controllerRef.current?.retry();
@@ -146,7 +175,7 @@ export function SosCallScreen({ route, navigation }: Props) {
       controllerRef.current.exit();
       return;
     }
-    navigation.navigate('Home');
+    navigation.navigate('Home', { showMap: true, sosReturnAt: Date.now() });
   };
 
   const formatTimer = (totalSecs: number) => {
@@ -288,7 +317,7 @@ export function SosCallScreen({ route, navigation }: Props) {
       case 'NO_MONITORING_ROOM':
         return 'Hệ thống chưa cấu hình phòng trực SOS (NO_MONITORING_ROOM / sos.monitoring-room-id).';
       case 'ROOM_UNAVAILABLE':
-        return 'Phòng trực SOS đang tạm ngưng hoặc không khớp bệnh viện (ROOM_UNAVAILABLE).';
+        return 'Phòng trực SOS đang tạm ngưng, thuộc bản đồ khác hoặc chưa có điểm hoạt động trên bản đồ hiện tại (ROOM_UNAVAILABLE).';
       case 'AMBIGUOUS_SHIFT':
         return 'Có nhiều hơn 1 nhân viên đang trực phòng SOS cùng lúc (AMBIGUOUS_SHIFT). Cần giữ đúng 1 người trong ca trực.';
       default:
@@ -301,6 +330,22 @@ export function SosCallScreen({ route, navigation }: Props) {
   const routingWarning = getSosRoutingWarning(sosRoutingStatus);
   const isAcknowledged =
     incidentState === 'ACKNOWLEDGED' || incidentState === 'IN_PROGRESS';
+  const ringRemainingSec =
+    callState === 'WAITING_STAFF' && incidentState !== 'FAILED' && ringDeadlineAtMs !== null
+      ? Math.max(0, Math.ceil((ringDeadlineAtMs - nowTickMs) / 1000))
+      : null;
+  const ringProgressPct =
+    ringRemainingSec !== null
+      ? Math.max(0, Math.min(100, (ringRemainingSec / SOS_RING_TIMEOUT_SEC) * 100))
+      : 0;
+  const autoReturnSec =
+    autoReturnAtMs !== null ? Math.max(1, Math.ceil((autoReturnAtMs - nowTickMs) / 1000)) : null;
+  const isCallFinishedOrTimedOut =
+    callState === 'RING_TIMED_OUT' ||
+    callState === 'ENDED' ||
+    incidentState === 'RESOLVED' ||
+    incidentState === 'CLOSED' ||
+    incidentState === 'FALSE_ALARM';
 
   return (
     <View
@@ -379,8 +424,20 @@ export function SosCallScreen({ route, navigation }: Props) {
               <AppText style={styles.apiValue}>{sosRoutingStatus || 'Chưa rõ'}</AppText>
             </View>
             <View style={styles.apiRow}>
+              <AppText style={styles.apiLabel}>NGƯỜI TRỰC:</AppText>
+              <AppText style={styles.apiValue}>{sosResponderAccountId || 'Chưa phân công'}</AppText>
+            </View>
+            <View style={styles.apiRow}>
               <AppText style={styles.apiLabel}>MÃ SỰ CỐ:</AppText>
               <AppText style={styles.apiValue}>{incidentId || 'Chưa nhận'}</AppText>
+            </View>
+            <View style={styles.apiRow}>
+              <AppText style={styles.apiLabel}>MÃ CẢNH BÁO:</AppText>
+              <AppText style={styles.apiValue}>{alertId || 'Chưa nhận'}</AppText>
+            </View>
+            <View style={styles.apiRow}>
+              <AppText style={styles.apiLabel}>BẢN ĐỒ SC:</AppText>
+              <AppText style={styles.apiValue}>{incidentMapId || mapId || 'Theo currentMap robot'}</AppText>
             </View>
             <View style={styles.apiRow}>
               <AppText style={styles.apiLabel}>PHIÊN MEDIA:</AppText>
@@ -478,6 +535,22 @@ export function SosCallScreen({ route, navigation }: Props) {
                 />
               </View>
             )}
+
+            {ringRemainingSec !== null && (
+              <View style={styles.ringCountdownWrap}>
+                <AppText style={styles.ringCountdownText}>
+                  Tự động quay về bản đồ sau {ringRemainingSec}s nếu chưa có nhân viên bắt máy
+                </AppText>
+                <View style={styles.ringProgressTrack}>
+                  <View
+                    style={[
+                      styles.ringProgressFill,
+                      { width: `${ringProgressPct}%` },
+                    ]}
+                  />
+                </View>
+              </View>
+            )}
           </View>
         )}
 
@@ -490,11 +563,35 @@ export function SosCallScreen({ route, navigation }: Props) {
                 {unansweredNotice || SOS_UNANSWERED_NOTICE}
               </AppText>
               <AppText style={styles.unansweredSub}>
-                Đang tự động quay lại màn hình bản đồ...
+                {autoReturnSec !== null
+                  ? `Đang tự động quay lại màn hình bản đồ sau ${autoReturnSec}s...`
+                  : 'Đang tự động quay lại màn hình bản đồ...'}
               </AppText>
             </View>
           </View>
         )}
+
+        {/* Thông báo tự động quay về bản đồ khi cuộc gọi hoặc sự cố đã kết thúc */}
+        {callState !== 'RING_TIMED_OUT' &&
+          (callState === 'ENDED' ||
+            incidentState === 'RESOLVED' ||
+            incidentState === 'CLOSED' ||
+            incidentState === 'FALSE_ALARM') &&
+          autoReturnAtMs !== null && (
+            <View style={styles.unansweredCard}>
+              <Ionicons name="map-outline" size={22} color="#BAE6FD" />
+              <View style={{ flex: 1 }}>
+                <AppText style={styles.unansweredTitle}>
+                  {incidentInfo.title}
+                </AppText>
+                <AppText style={styles.unansweredSub}>
+                  {autoReturnSec !== null
+                    ? `Đang tự động quay lại màn hình bản đồ sau ${autoReturnSec}s...`
+                    : 'Đang tự động quay lại màn hình bản đồ...'}
+                </AppText>
+              </View>
+            </View>
+          )}
 
         {/* Real-time Tọa độ định vị */}
         <View style={styles.locationNotice}>
@@ -502,7 +599,7 @@ export function SosCallScreen({ route, navigation }: Props) {
           <AppText style={styles.locationNoticeText}>
             {hasValidCoords
               ? `Tọa độ Robot: X: ${xM.toFixed(2)}m · Y: ${yM.toFixed(2)}m${roomName ? ` · ${roomName}` : ''}`
-              : 'Chưa có tọa độ định vị chính xác'}
+              : 'Chưa có tọa độ trực tiếp hợp lệ · Gửi SOS theo bản đồ hiện tại của robot'}
           </AppText>
         </View>
 
@@ -587,8 +684,10 @@ export function SosCallScreen({ route, navigation }: Props) {
               pressed && { transform: [{ scale: 0.96 }], opacity: 0.9 },
             ]}
           >
-            <Ionicons name="close" size={22} color="#FFFFFF" />
-            <AppText style={styles.endCallText}>Kết thúc · Đóng SOS</AppText>
+            <Ionicons name={isCallFinishedOrTimedOut ? 'map-outline' : 'close'} size={22} color="#FFFFFF" />
+            <AppText style={styles.endCallText}>
+              {isCallFinishedOrTimedOut ? 'Quay lại bản đồ ngay' : 'Kết thúc · Đóng SOS'}
+            </AppText>
           </Pressable>
         </View>
       </View>
@@ -701,6 +800,30 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
+  },
+  ringCountdownWrap: {
+    width: '100%',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 4,
+  },
+  ringCountdownText: {
+    color: '#BAE6FD',
+    fontSize: 12,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  ringProgressTrack: {
+    width: '100%',
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: 'rgba(148, 163, 184, 0.28)',
+    overflow: 'hidden',
+  },
+  ringProgressFill: {
+    height: '100%',
+    borderRadius: 2,
+    backgroundColor: '#38BDF8',
   },
   hardwareDisclaimerCard: {
     flexDirection: 'row',

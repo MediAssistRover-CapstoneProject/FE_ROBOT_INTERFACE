@@ -7,7 +7,7 @@ import {
   generateUuid,
 } from './config';
 import { DeviceTokenResponse } from './types';
-import { recordServerTimeFromHeaders } from './serverClock';
+import { getServerNowMs, recordServerTimeFromHeaders } from './serverClock';
 
 export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
@@ -21,6 +21,16 @@ interface DeviceJwtClaims {
   robotId?: string;
   robotCode?: string;
   exp?: number;
+}
+
+const TOKEN_REFRESH_BUFFER_MS = 60_000;
+
+interface ActiveTokenRefresh {
+  key: string;
+  controller: AbortController;
+  promise: Promise<string | null>;
+  waiters: number;
+  cancelledByWaiters: boolean;
 }
 
 function decodeBase64Url(input: string): string {
@@ -54,6 +64,7 @@ class ApiClient {
   private robotId: string | null = null;
   private tokenExpiresAt: number = 0;
   private lastAuthError: string | null = null;
+  private activeTokenRefresh: ActiveTokenRefresh | null = null;
 
   constructor() {
     if (DEFAULT_DEVICE_TOKEN) {
@@ -65,7 +76,7 @@ class ApiClient {
     const trimmed = jwtToken.trim();
     if (!trimmed) return false;
     const claims = parseDeviceJwtClaims(trimmed);
-    const now = Date.now();
+    const now = getServerNowMs();
     const expMs = typeof claims?.exp === 'number' ? claims.exp * 1000 : now + 3600 * 1000;
     if (expMs <= now + 5_000) {
       this.lastAuthError = `Device JWT đã hết hạn (${new Date(expMs).toISOString()})`;
@@ -103,7 +114,7 @@ class ApiClient {
   public setToken(token: string, robotId?: string, expiresInMs = 3600 * 1000) {
     this.token = token;
     if (robotId) this.robotId = robotId;
-    this.tokenExpiresAt = Date.now() + expiresInMs;
+    this.tokenExpiresAt = getServerNowMs() + expiresInMs;
     this.lastAuthError = null;
   }
 
@@ -111,10 +122,31 @@ class ApiClient {
     this.token = null;
     this.tokenExpiresAt = 0;
     this.lastAuthError = null;
+    this.activeTokenRefresh = null;
+  }
+
+  private isCachedTokenFresh(bufferMs = TOKEN_REFRESH_BUFFER_MS): boolean {
+    return Boolean(this.token && this.tokenExpiresAt > getServerNowMs() + bufferMs);
   }
 
   /**
-   * Acquire or refresh deviceBearerAuth token using robotCode and deviceSecret
+   * Refresh Device JWT when missing, expired, or within the pre-expiry buffer
+   * (e.g. when returning to foreground after tablet sleep).
+   */
+  public async refreshDeviceTokenIfNeeded(
+    robotCode = DEFAULT_ROBOT_CODE,
+    deviceSecret = DEFAULT_DEVICE_SECRET,
+  ): Promise<string | null> {
+    if (this.isCachedTokenFresh(TOKEN_REFRESH_BUFFER_MS)) {
+      return this.token;
+    }
+    return this.ensureDeviceToken(robotCode, deviceSecret);
+  }
+
+  /**
+   * Acquire or refresh deviceBearerAuth token using robotCode and deviceSecret.
+   * Coalesces concurrent callers with identical config into one /pi/auth/token request
+   * while tracking active waiters so one caller's AbortSignal does not cancel others.
    */
   public async ensureDeviceToken(
     robotCode = DEFAULT_ROBOT_CODE,
@@ -122,22 +154,113 @@ class ApiClient {
     signal?: AbortSignal,
     timeoutMs = 10_000,
   ): Promise<string | null> {
-    const now = Date.now();
-    if (this.token && this.tokenExpiresAt > now + 60_000) {
+    if (this.isCachedTokenFresh(TOKEN_REFRESH_BUFFER_MS)) {
       this.lastAuthError = null;
       return this.token;
     }
 
-    const controller = new AbortController();
-    let timedOut = false;
-    const onExternalAbort = () => controller.abort();
-    if (signal) {
-      if (signal.aborted) controller.abort();
-      else signal.addEventListener('abort', onExternalAbort, { once: true });
+    if (signal?.aborted) {
+      if (!this.activeTokenRefresh) {
+        this.lastAuthError = 'Yêu cầu xác thực đã bị hủy.';
+      }
+      return null;
     }
+
+    const refreshKey = `${this.baseUrl}|${robotCode}|${deviceSecret}`;
+    let entry = this.activeTokenRefresh;
+
+    if (!entry || entry.key !== refreshKey) {
+      // Invalidate any stale/expired token immediately before network acquisition
+      if (this.tokenExpiresAt > 0 && this.tokenExpiresAt <= getServerNowMs() + 5_000) {
+        this.token = null;
+      }
+
+      const sharedController = new AbortController();
+      const createdEntry: ActiveTokenRefresh = {
+        key: refreshKey,
+        controller: sharedController,
+        waiters: 0,
+        cancelledByWaiters: false,
+        promise: Promise.resolve(null),
+      };
+      createdEntry.promise = this.executeTokenFetch(
+        robotCode,
+        deviceSecret,
+        createdEntry,
+        timeoutMs,
+      ).finally(() => {
+        if (this.activeTokenRefresh === createdEntry) {
+          this.activeTokenRefresh = null;
+        }
+      });
+      this.activeTokenRefresh = createdEntry;
+      entry = createdEntry;
+    }
+
+    return this.awaitRefreshWithCallerSignal(entry, signal);
+  }
+
+  private awaitRefreshWithCallerSignal(
+    entry: ActiveTokenRefresh,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    entry.waiters += 1;
+
+    if (!signal) {
+      return entry.promise.finally(() => {
+        entry.waiters = Math.max(0, entry.waiters - 1);
+      });
+    }
+
+    return new Promise<string | null>((resolve) => {
+      let settled = false;
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        entry.waiters = Math.max(0, entry.waiters - 1);
+        if (entry.waiters === 0) {
+          entry.cancelledByWaiters = true;
+          this.lastAuthError = 'Yêu cầu xác thực đã bị hủy.';
+          if (this.activeTokenRefresh === entry) {
+            this.activeTokenRefresh = null;
+          }
+          entry.controller.abort();
+        }
+        resolve(null);
+      };
+
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      entry.promise.then(
+        (tok) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          entry.waiters = Math.max(0, entry.waiters - 1);
+          resolve(tok);
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          entry.waiters = Math.max(0, entry.waiters - 1);
+          resolve(null);
+        },
+      );
+    });
+  }
+
+  private async executeTokenFetch(
+    robotCode: string,
+    deviceSecret: string,
+    entry: ActiveTokenRefresh,
+    timeoutMs: number,
+  ): Promise<string | null> {
+    let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      controller.abort();
+      entry.controller.abort();
     }, timeoutMs);
 
     try {
@@ -151,20 +274,28 @@ class ApiClient {
           'X-Request-ID': generateUuid(),
         },
         body: JSON.stringify({ robotCode, deviceSecret }),
-        signal: controller.signal,
+        signal: entry.controller.signal,
       });
 
       recordServerTimeFromHeaders(response.headers);
 
       if (response.ok) {
         const data: DeviceTokenResponse = await response.json();
+        const claims =
+          typeof data.accessToken === 'string' ? parseDeviceJwtClaims(data.accessToken) : null;
+        const parsedExpiresAt = data.expiresAt ? Date.parse(data.expiresAt) : NaN;
+        const claimExpiresAt = typeof claims?.exp === 'number' ? claims.exp * 1000 : NaN;
+        const expMs = Number.isFinite(parsedExpiresAt)
+          ? parsedExpiresAt
+          : Number.isFinite(claimExpiresAt)
+            ? claimExpiresAt
+            : getServerNowMs() + 3600 * 1000;
+
         this.token = data.accessToken;
-        this.robotId = data.robotId;
-        this.tokenExpiresAt = data.expiresAt
-          ? new Date(data.expiresAt).getTime()
-          : now + 3600 * 1000;
+        this.robotId = data.robotId || claims?.robotId || this.robotId;
+        this.tokenExpiresAt = expMs;
         this.lastAuthError = null;
-        console.log(`[API AUTH] OK robotId=${data.robotId}`);
+        console.log(`[API AUTH] OK robotId=${this.robotId}`);
         return this.token;
       }
 
@@ -176,26 +307,43 @@ class ApiClient {
       // The signal and our timer identify the cause regardless of native error wording.
       this.lastAuthError = timedOut
         ? `Quá thời gian chờ xác thực (${Math.round(timeoutMs / 1000)}s) tới ${this.baseUrl}. Kiểm tra backend và địa chỉ API.`
-        : signal?.aborted || controller.signal.aborted
+        : entry.cancelledByWaiters || entry.controller.signal.aborted
           ? 'Yêu cầu xác thực đã bị hủy.'
-        : err instanceof Error
-          ? err.message
-          : String(err);
+          : err instanceof Error
+            ? err.message
+            : String(err);
       console.warn(`[API AUTH] Lỗi kết nối (${this.baseUrl}):`, this.lastAuthError);
     } finally {
       clearTimeout(timer);
-      if (signal) {
-        signal.removeEventListener('abort', onExternalAbort);
-      }
     }
-    if (this.tokenExpiresAt > 0 && this.tokenExpiresAt <= Date.now()) {
+
+    if (this.tokenExpiresAt > 0 && this.tokenExpiresAt <= getServerNowMs()) {
       this.token = null;
     }
     return this.token;
   }
 
+  private async fetchWithTimeout(
+    fullUrl: string,
+    init: { method: string; headers: Record<string, string>; body?: string },
+    timeoutMs: number,
+  ): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(fullUrl, {
+        ...init,
+        signal: controller.signal,
+      });
+      recordServerTimeFromHeaders(res.headers);
+      return res;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /**
-   * Universal fetch with error handling and headers
+   * Universal fetch with error handling, headers, and idempotent 401 retry
    */
   public async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
     const {
@@ -213,7 +361,8 @@ class ApiClient {
       ...headers,
     };
 
-    if (body !== undefined) {
+    const serializedBody = body !== undefined ? JSON.stringify(body) : undefined;
+    if (serializedBody !== undefined) {
       reqHeaders['Content-Type'] = 'application/json';
       if (!reqHeaders['Idempotency-Key']) {
         reqHeaders['Idempotency-Key'] = requestId;
@@ -222,24 +371,44 @@ class ApiClient {
 
     if (requiresAuth) {
       const token = await this.ensureDeviceToken();
-      if (!token) throw new Error(`Robot chưa xác thực được với máy chủ (${this.baseUrl}): ${this.lastAuthError || 'Chưa có Device token'}`);
+      if (!token) {
+        throw new Error(
+          `Robot chưa xác thực được với máy chủ (${this.baseUrl}): ${this.lastAuthError || 'Chưa có Device token'}`,
+        );
+      }
       reqHeaders.Authorization = `Bearer ${token}`;
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
     const fullUrl = path.startsWith('http') ? path : `${this.baseUrl}${path}`;
 
     try {
-      const res = await fetch(fullUrl, {
-        method,
-        headers: reqHeaders,
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal: controller.signal,
-      });
+      let res = await this.fetchWithTimeout(
+        fullUrl,
+        { method, headers: reqHeaders, body: serializedBody },
+        timeoutMs,
+      );
 
-      clearTimeout(timer);
-      recordServerTimeFromHeaders(res.headers);
+      if (res.status === 401 && requiresAuth) {
+        console.warn(`[API AUTH] 401 on ${method} ${path} — làm mới Device token và thử lại 1 lần`);
+        this.token = null;
+        this.tokenExpiresAt = 0;
+        const freshToken = await this.ensureDeviceToken();
+        if (!freshToken) {
+          const errorText = await res.text().catch(() => '');
+          throw new Error(
+            `API Error [401] ${path}: ${errorText || res.statusText} (làm mới token thất bại: ${this.lastAuthError || 'unknown'})`,
+          );
+        }
+        const retryHeaders = {
+          ...reqHeaders,
+          Authorization: `Bearer ${freshToken}`,
+        };
+        res = await this.fetchWithTimeout(
+          fullUrl,
+          { method, headers: retryHeaders, body: serializedBody },
+          timeoutMs,
+        );
+      }
 
       if (!res.ok) {
         const errorText = await res.text().catch(() => '');
@@ -254,7 +423,6 @@ class ApiClient {
 
       return (await res.json()) as T;
     } catch (err: unknown) {
-      clearTimeout(timer);
       const message = err instanceof Error ? err.message : String(err);
       console.warn(`[API ERR] ${method} ${fullUrl}:`, message);
       throw new Error(`Kết nối API thất bại (${path}): ${message}`);

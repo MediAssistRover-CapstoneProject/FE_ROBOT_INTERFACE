@@ -35,12 +35,21 @@ import {
   MapRobotPose,
   MapPlanPoint,
 } from '../../components/map/BackendHospitalMap';
+import {
+  formatRoomDisplayLabel,
+  resolveClinicalRoomStyle,
+} from '../../components/map/mapPalette';
 import { apiClient, robotApiService } from '../../services/api';
+import { resolveSosLocationFromRuntime } from '../emergency/sosPoseValidation';
 import {
   computeGuidance,
   guidanceSymbol,
   NavigationGuidanceResult,
 } from '../navigation/navigationGuidance';
+import {
+  RobotRealtimeStreamController,
+  type CoordinatedRobotRealtimeState,
+} from '../navigation/robotPoseStream';
 import {
   robotMapService,
   ActiveVoiceInteractionSummary,
@@ -50,14 +59,12 @@ import {
   DEFAULT_HOSPITAL_ENDPOINTS,
   PresentationDocument,
   RobotSnapshotSummary,
-  getAdaptivePollDelayMs,
-  POLL_INTERVAL_IDLE_MS,
 } from '../../services/api/robotMapService';
 import { colors, radii, spacing } from '../../theme';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Home'>;
 
-export function PatientHubScreen({ navigation }: Props) {
+export function PatientHubScreen({ route, navigation }: Props) {
   const insets = useSafeAreaInsets();
   const isFocused = useIsFocused();
   const [rootBounds, setRootBounds] = useState<{ width: number; height: number }>({
@@ -65,11 +72,16 @@ export function PatientHubScreen({ navigation }: Props) {
     height: 0,
   });
 
-  // Theo dõi trạng thái foreground của ứng dụng để tạm dừng poll khi xuống nền
+  // Theo dõi trạng thái foreground của ứng dụng để tạm dừng poll khi xuống nền và làm mới Device JWT khi quay lại
   const [isAppActive, setIsAppActive] = useState<boolean>(AppState.currentState === 'active');
   useEffect(() => {
+    void apiClient.refreshDeviceTokenIfNeeded();
     const subscription = AppState.addEventListener('change', (nextState) => {
-      setIsAppActive(nextState === 'active');
+      const active = nextState === 'active';
+      setIsAppActive(active);
+      if (active) {
+        void apiClient.refreshDeviceTokenIfNeeded();
+      }
     });
     return () => subscription.remove();
   }, []);
@@ -81,16 +93,39 @@ export function PatientHubScreen({ navigation }: Props) {
 
   // 1. Dữ liệu Bản đồ Backend (chỉ đọc từ /api/v1/maps & /endpoints)
   const [activeMap, setActiveMap] = useState<MapResponse>(DEFAULT_HOSPITAL_MAP);
+  const activeMapIdRef = useRef<string>(activeMap.mapId);
+  activeMapIdRef.current = activeMap.mapId;
   const [mapMetadata, setMapMetadata] = useState<Record<string, any>>(DEFAULT_MAP_METADATA);
   const [zones, setZones] = useState<ZoneDto[]>(DEFAULT_HOSPITAL_ZONES);
   const [endpoints, setEndpoints] = useState<EndpointResponse[]>(DEFAULT_HOSPITAL_ENDPOINTS);
   const [presentationDoc, setPresentationDoc] = useState<PresentationDocument | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [isMapLoaded, setIsMapLoaded] = useState<boolean>(false);
+  const [watchedRobotId, setWatchedRobotId] = useState<string | null>(null);
 
-  // 2. Vị trí Robot AMR từ Backend (chỉ hiển thị dữ liệu thật)
+  // 2. Vị trí Robot AMR từ Backend (luôn giữ mẫu tọa độ THỰC chưa nội suy để vẽ & dùng cho SOS)
   const [robotPose, setRobotPose] = useState<MapRobotPose | null>(null);
   const [isPoseLive, setIsPoseLive] = useState<boolean>(false);
+  const [poseEpoch, setPoseEpoch] = useState<number>(0);
+  const snapshotMetaRef = useRef<{
+    robotId: string | null;
+    robotCurrentMapId: string | null;
+    sessionMapId: string | null;
+    sessionState: string | null;
+    mapAssetHash: string | null;
+    sessionMapAssetHash: string | null;
+    observedAt: string | null;
+  }>({
+    robotId: null,
+    robotCurrentMapId: null,
+    sessionMapId: null,
+    sessionState: null,
+    mapAssetHash: null,
+    sessionMapAssetHash: null,
+    observedAt: null,
+  });
+  const mapReloadAttemptRef = useRef<{ mapId: string; at: number } | null>(null);
+  const mapReloadInFlightRef = useRef<boolean>(false);
 
   // 3. Lộ trình & Chỉ dẫn Nav2 thật từ Backend (chỉ vẽ khi server có lộ trình)
   const [liveNavPlan, setLiveNavPlan] = useState<MapPlanPoint[] | null>(null);
@@ -103,8 +138,41 @@ export function PatientHubScreen({ navigation }: Props) {
   const [activeVoice, setActiveVoice] = useState<ActiveVoiceInteractionSummary | null>(null);
   const [mqttConnected, setMqttConnected] = useState<boolean>(true);
   const [manualMapInIdle, setManualMapInIdle] = useState<boolean>(false);
+  const [inspectedRoomKey, setInspectedRoomKey] = useState<string | null>(null);
+  const [sosNoticeBanner, setSosNoticeBanner] = useState<string | null>(null);
+  const lastSosReturnAtRef = useRef<number | null>(null);
   const lastVoiceInteractionIdRef = useRef<string | null>(null);
   const wasNavigatingRef = useRef<boolean>(false);
+
+  // Khi quay về từ màn hình SOS (nhất là lúc hết chuông chưa ai nghe máy), mở thẳng giao diện bản đồ & hiện thông báo
+  useEffect(() => {
+    const params = route.params;
+    if (!params) return;
+    const returnToken =
+      typeof params.sosReturnAt === 'number' ? params.sosReturnAt : null;
+    if (returnToken !== null && lastSosReturnAtRef.current === returnToken) {
+      return;
+    }
+    if (params.showMap || params.sosReturnNotice) {
+      if (returnToken !== null) {
+        lastSosReturnAtRef.current = returnToken;
+      }
+      if (params.showMap) {
+        setManualMapInIdle(true);
+      }
+      if (params.sosReturnNotice) {
+        setSosNoticeBanner(params.sosReturnNotice);
+      }
+    }
+  }, [route.params]);
+
+  useEffect(() => {
+    if (!sosNoticeBanner) return;
+    const timer = setTimeout(() => {
+      setSosNoticeBanner(null);
+    }, 8_000);
+    return () => clearTimeout(timer);
+  }, [sosNoticeBanner]);
 
   // 4. Trạng thái hiển thị giao diện xác thực Staff (QR hoặc Khuôn mặt) khi robot ở bước AUTHENTICATE
   const [activeAuthOverlay, setActiveAuthOverlay] = useState<ActiveAuthOverlayState | null>(null);
@@ -113,6 +181,7 @@ export function PatientHubScreen({ navigation }: Props) {
   const handledAuthStepIdsRef = useRef<Set<string>>(new Set());
   const handledAuthSessionKeysRef = useRef<Set<string>>(new Set());
   const checkingAuthRef = useRef<boolean>(false);
+  const latestAuthSnapRef = useRef<RobotSnapshotSummary | null>(null);
   const mountedRef = useRef<boolean>(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -121,8 +190,17 @@ export function PatientHubScreen({ navigation }: Props) {
     };
   }, []);
 
-  const pollInFlightRef = useRef<boolean>(false);
-  const initialDelayRef = useRef<number | null>(null);
+  const streamControllerRef = useRef<RobotRealtimeStreamController | null>(null);
+  const seedSnapshotRef = useRef<RobotSnapshotSummary | null>(null);
+  const secondaryInFlightRef = useRef<{ guidance: boolean; voice: boolean }>({
+    guidance: false,
+    voice: false,
+  });
+  const secondaryFetchedAtRef = useRef<{ guidanceAt: number; voiceAt: number }>({
+    guidanceAt: 0,
+    voiceAt: 0,
+  });
+  const prevOverlayOpenRef = useRef<boolean>(false);
 
   const syncAuthWindow = useCallback(async (snap: RobotSnapshotSummary) => {
     const jobId = snap.activeJobId;
@@ -169,9 +247,30 @@ export function PatientHubScreen({ navigation }: Props) {
     }
   }, []);
 
+  const applySnapshotSummaryRef = useRef<
+    ((snap: RobotSnapshotSummary, targetMapId: string, allowMapReload?: boolean) => void) | null
+  >(null);
+
   const applySnapshotSummary = useCallback(
-    (snap: RobotSnapshotSummary, targetMapId: string) => {
-      if (snap.pose && (!snap.pose.mapId || snap.pose.mapId === targetMapId)) {
+    (snap: RobotSnapshotSummary, targetMapId: string, allowMapReload = true) => {
+      if (snap.snapshotReachable) {
+        snapshotMetaRef.current = {
+          robotId: snap.robotId ?? snapshotMetaRef.current.robotId,
+          robotCurrentMapId: snap.currentMapId ?? null,
+          sessionMapId: snap.sessionMapId ?? null,
+          sessionState: snap.sessionState ?? null,
+          mapAssetHash: snap.mapAssetHash ?? null,
+          sessionMapAssetHash: snap.sessionMapAssetHash ?? null,
+          observedAt: snap.observedAt ?? null,
+        };
+      }
+
+      if (
+        snap.pose &&
+        snap.pose.mapId &&
+        targetMapId &&
+        snap.pose.mapId.toLowerCase() === targetMapId.toLowerCase()
+      ) {
         setRobotPose(snap.pose);
         setIsPoseLive(Boolean(snap.isPoseLive));
       } else {
@@ -179,6 +278,51 @@ export function PatientHubScreen({ navigation }: Props) {
           setRobotPose(null);
         }
         setIsPoseLive(false);
+      }
+
+      if (allowMapReload && snap.snapshotReachable) {
+        const activeSessionMapId =
+          snap.sessionState &&
+          ['WAITING_FOR_PI', 'LOCALIZING', 'READY'].includes(snap.sessionState)
+            ? snap.sessionMapId
+            : null;
+        const desiredMapId = activeSessionMapId || snap.currentMapId || null;
+        const now = Date.now();
+        const recentlyAttemptedSame =
+          mapReloadAttemptRef.current &&
+          mapReloadAttemptRef.current.mapId === desiredMapId &&
+          now - mapReloadAttemptRef.current.at < 15_000;
+        if (
+          desiredMapId &&
+          desiredMapId.toLowerCase() !== targetMapId.toLowerCase() &&
+          !mapReloadInFlightRef.current &&
+          !recentlyAttemptedSame
+        ) {
+          mapReloadInFlightRef.current = true;
+          mapReloadAttemptRef.current = { mapId: desiredMapId, at: now };
+          void robotMapService
+            .loadMapPackage(desiredMapId)
+            .then((pkg) => {
+              if (!mountedRef.current) return;
+              setActiveMap(pkg.activeMap);
+              setMapMetadata(pkg.metadata);
+              setZones(pkg.zones);
+              setEndpoints(pkg.endpoints);
+              setPresentationDoc(pkg.presentation ?? null);
+              setAuthToken(pkg.token);
+              if (pkg.initialSnapshot) {
+                applySnapshotSummaryRef.current?.(
+                  pkg.initialSnapshot,
+                  pkg.activeMap.mapId,
+                  false,
+                );
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              mapReloadInFlightRef.current = false;
+            });
+        }
       }
 
       setSelectedStepType(snap.selectedStepType ?? null);
@@ -215,11 +359,122 @@ export function PatientHubScreen({ navigation }: Props) {
       }
 
       if (snap.activeJobId && snap.selectedStepType === 'AUTHENTICATE') {
+        latestAuthSnapRef.current = snap;
         void syncAuthWindow(snap);
+      } else {
+        latestAuthSnapRef.current = null;
       }
     },
     [syncAuthWindow]
   );
+  applySnapshotSummaryRef.current = applySnapshotSummary;
+
+  const refreshSecondaryStateInBackground = useCallback((snap: RobotSnapshotSummary) => {
+    if (!snap.snapshotReachable || !snap.robotId) return;
+    const now = Date.now();
+    const hasPlanPoints = Boolean(snap.navigationPlan && snap.navigationPlan.length >= 2);
+    const shouldFetchGuidance = Boolean(
+      snap.activeJobId || hasPlanPoints || snap.status !== 'IDLE',
+    );
+
+    if (
+      shouldFetchGuidance &&
+      !secondaryInFlightRef.current.guidance &&
+      now - secondaryFetchedAtRef.current.guidanceAt >= 2_000
+    ) {
+      secondaryInFlightRef.current.guidance = true;
+      secondaryFetchedAtRef.current.guidanceAt = now;
+      const fallbackPlan = snap.navigationPlan
+        ? {
+            endpointId: snap.planEndpointId,
+            endpointName: snap.planEndpointName,
+            points: snap.navigationPlan,
+          }
+        : null;
+      void robotMapService
+        .fetchNavigationGuidance(snap.robotId, fallbackPlan)
+        .then((res) => {
+          if (!mountedRef.current || !res) return;
+          if (res.navigationPlan && res.navigationPlan.length >= 2) {
+            setLiveNavPlan(res.navigationPlan);
+            setPlanEndpointId(res.planEndpointId ?? null);
+            setPlanEndpointName(res.planEndpointName ?? null);
+          }
+          if (res.backendGuidance && res.backendGuidance.state !== 'IDLE') {
+            setBackendGuidance(res.backendGuidance);
+          } else {
+            setBackendGuidance(null);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          secondaryInFlightRef.current.guidance = false;
+        });
+    }
+
+    const snapNavigating = isNavigationGuidanceActive({
+      hasPlannedPath: hasPlanPoints,
+      guidance:
+        snap.backendGuidance && snap.backendGuidance.state !== 'IDLE'
+          ? snap.backendGuidance
+          : null,
+      selectedStepType: snap.selectedStepType ?? null,
+    });
+    if (
+      !snapNavigating &&
+      !secondaryInFlightRef.current.voice &&
+      now - secondaryFetchedAtRef.current.voiceAt >= 4_000
+    ) {
+      secondaryInFlightRef.current.voice = true;
+      secondaryFetchedAtRef.current.voiceAt = now;
+      void robotMapService
+        .loadActiveVoiceInteraction(snap.robotId)
+        .then((voice) => {
+          if (!mountedRef.current) return;
+          setActiveVoice(voice);
+          if (voice && voice.voiceInteractionId !== lastVoiceInteractionIdRef.current) {
+            lastVoiceInteractionIdRef.current = voice.voiceInteractionId;
+            setManualMapInIdle(false);
+          } else if (!voice) {
+            lastVoiceInteractionIdRef.current = null;
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          secondaryInFlightRef.current.voice = false;
+        });
+    }
+  }, []);
+
+  const applyCoordinatedStreamStateRef = useRef<
+    ((state: CoordinatedRobotRealtimeState) => void) | null
+  >(null);
+
+  const applyCoordinatedStreamState = useCallback(
+    (streamState: CoordinatedRobotRealtimeState) => {
+      const snap = streamState.summary;
+      const currentMapId = activeMapIdRef.current;
+
+      setPoseEpoch(streamState.poseEpoch);
+
+      if (
+        (streamState.lastEventSource ?? streamState.lastPoseSource) === 'sse-pose' &&
+        snap.pose?.mapId &&
+        currentMapId &&
+        snap.pose.mapId.toLowerCase() === currentMapId.toLowerCase()
+      ) {
+        snapshotMetaRef.current.observedAt = snap.observedAt ?? snapshotMetaRef.current.observedAt;
+        setRobotPose(snap.pose);
+        setIsPoseLive(Boolean(snap.isPoseLive));
+        return;
+      }
+
+      applySnapshotSummaryRef.current?.(snap, currentMapId);
+      refreshSecondaryStateInBackground(snap);
+    },
+    [refreshSecondaryStateInBackground],
+  );
+  applyCoordinatedStreamStateRef.current = applyCoordinatedStreamState;
 
   // Tải gói dữ liệu Bản đồ lúc khởi tạo (tái sử dụng snapshot ban đầu, tránh gọi trùng)
   useEffect(() => {
@@ -230,45 +485,24 @@ export function PatientHubScreen({ navigation }: Props) {
         const pkg = await robotMapService.loadMapPackage();
         if (!alive) return;
         setActiveMap(pkg.activeMap);
+        activeMapIdRef.current = pkg.activeMap.mapId;
         setMapMetadata(pkg.metadata);
         setZones(pkg.zones);
         setEndpoints(pkg.endpoints);
         setPresentationDoc(pkg.presentation ?? null);
         setAuthToken(pkg.token);
+        seedSnapshotRef.current = pkg.initialSnapshot ?? null;
+
         if (pkg.initialSnapshot) {
           applySnapshotSummary(pkg.initialSnapshot, pkg.activeMap.mapId);
-          const initNavigating = isNavigationGuidanceActive({
-            hasPlannedPath: Boolean(
-              pkg.initialSnapshot.navigationPlan &&
-                pkg.initialSnapshot.navigationPlan.length >= 2,
-            ),
-            guidance:
-              pkg.initialSnapshot.backendGuidance &&
-              pkg.initialSnapshot.backendGuidance.state !== 'IDLE'
-                ? pkg.initialSnapshot.backendGuidance
-                : null,
-            selectedStepType: pkg.initialSnapshot.selectedStepType ?? null,
-          });
-          let initVoice = false;
-          if (!initNavigating && pkg.initialSnapshot.snapshotReachable) {
-            const voice = await robotMapService.loadActiveVoiceInteraction(
-              pkg.initialSnapshot.robotId,
-            );
-            if (!alive) return;
-            setActiveVoice(voice);
-            initVoice = Boolean(voice);
-            if (voice) {
-              lastVoiceInteractionIdRef.current = voice.voiceInteractionId;
-              setManualMapInIdle(false);
-            }
-          }
-          const hasActivity = Boolean(
-            initVoice ||
-              pkg.initialSnapshot.activeJobId ||
-              pkg.initialSnapshot.navigationPlan?.length ||
-              pkg.initialSnapshot.status !== 'IDLE'
-          );
-          initialDelayRef.current = hasActivity ? 200 : POLL_INTERVAL_IDLE_MS;
+          refreshSecondaryStateInBackground(pkg.initialSnapshot);
+        }
+
+        const resolvedRobotId =
+          pkg.initialSnapshot?.robotId ||
+          (await robotMapService.resolveActiveRobotId(pkg.token));
+        if (alive && resolvedRobotId) {
+          setWatchedRobotId(resolvedRobotId);
         }
       } catch (err) {
         console.warn('Lỗi khi tải map backend:', err);
@@ -283,76 +517,67 @@ export function PatientHubScreen({ navigation }: Props) {
     return () => {
       alive = false;
     };
-  }, [applySnapshotSummary]);
+  }, [applySnapshotSummary, refreshSecondaryStateInBackground]);
 
-  // Poll thông minh theo chu kỳ setTimeout nối tiếp (2.5s khi chạy, 8s khi IDLE),
-  // chỉ chạy khi app active + màn hình Map đang focus + không ở màn xác thực QR/Face
+  // Luồng SSE thời gian thực duy nhất GET /api/v1/robots/{id}/stream + fallback poll có kiểm soát
   useEffect(() => {
-    if (!isMapLoaded || !isFocused || !isAppActive || activeAuthOverlay !== null) {
+    if (!isMapLoaded || !isFocused || !isAppActive || !watchedRobotId) {
       return;
     }
 
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
+    const controller = new RobotRealtimeStreamController({
+      robotId: watchedRobotId,
+      getViewerToken: () => robotMapService.getViewerToken(),
+      onUnauthorizedToken: () => robotMapService.invalidateViewerTokenIfUnauthorized(),
+      loadSnapshotOnly: (id, signal) =>
+        robotMapService.loadRobotSnapshotOnly({ robotId: id, signal }),
+      onState: (nextState) => {
+        if (!mountedRef.current) return;
+        applyCoordinatedStreamStateRef.current?.(nextState);
+      },
+    });
 
-    const scheduleNext = (delayMs: number) => {
-      if (cancelled) return;
-      timer = setTimeout(() => {
-        void runPoll();
-      }, delayMs);
-    };
-
-    const runPoll = async () => {
-      if (cancelled || pollInFlightRef.current) return;
-      pollInFlightRef.current = true;
-      let nextDelayMs = POLL_INTERVAL_IDLE_MS;
-      try {
-        const snap = await robotMapService.loadRobotSnapshot();
-        if (cancelled) return;
-        applySnapshotSummary(snap, activeMap.mapId);
-        const snapNavigating = isNavigationGuidanceActive({
-          hasPlannedPath: Boolean(snap.navigationPlan && snap.navigationPlan.length >= 2),
-          guidance:
-            snap.backendGuidance && snap.backendGuidance.state !== 'IDLE'
-              ? snap.backendGuidance
-              : null,
-          selectedStepType: snap.selectedStepType ?? null,
-        });
-        let hasVoice = false;
-        if (!snapNavigating && snap.snapshotReachable) {
-          const voice = await robotMapService.loadActiveVoiceInteraction(snap.robotId);
-          if (cancelled) return;
-          setActiveVoice(voice);
-          hasVoice = Boolean(voice);
-          if (voice && voice.voiceInteractionId !== lastVoiceInteractionIdRef.current) {
-            lastVoiceInteractionIdRef.current = voice.voiceInteractionId;
-            setManualMapInIdle(false);
-          } else if (!voice) {
-            lastVoiceInteractionIdRef.current = null;
-          }
-        }
-        nextDelayMs = getAdaptivePollDelayMs(snap, hasVoice);
-      } catch {
-        nextDelayMs = POLL_INTERVAL_IDLE_MS;
-      } finally {
-        pollInFlightRef.current = false;
-        scheduleNext(nextDelayMs);
-      }
-    };
-
-    if (initialDelayRef.current !== null) {
-      const delay = initialDelayRef.current;
-      initialDelayRef.current = null;
-      scheduleNext(delay);
-    } else {
-      void runPoll();
-    }
+    streamControllerRef.current = controller;
+    controller.start(seedSnapshotRef.current);
+    seedSnapshotRef.current = null;
 
     return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
+      if (streamControllerRef.current === controller) {
+        streamControllerRef.current = null;
+      }
+      controller.stop();
     };
-  }, [activeAuthOverlay, activeMap.mapId, applySnapshotSummary, isAppActive, isFocused, isMapLoaded]);
+  }, [isAppActive, isFocused, isMapLoaded, watchedRobotId]);
+
+  // Thông báo luồng pose ngay khi đóng/mở lớp phủ camera xác thực để cập nhật vị trí tức thì
+  useEffect(() => {
+    const isOpen = activeAuthOverlay !== null;
+    if (!prevOverlayOpenRef.current && isOpen) {
+      streamControllerRef.current?.notifyOverlayOpened();
+    } else if (prevOverlayOpenRef.current && !isOpen) {
+      streamControllerRef.current?.notifyReturnedToMap();
+    }
+    prevOverlayOpenRef.current = isOpen;
+  }, [activeAuthOverlay]);
+
+  // Nếu BE vừa chọn bước AUTHENTICATE nhưng chưa kịp tạo cửa sổ QR/Face (~550ms sau selectedAt),
+  // tự kiểm tra lại mỗi 900ms cho tới khi mở overlay hoặc rời bước AUTHENTICATE.
+  useEffect(() => {
+    if (
+      selectedStepType !== 'AUTHENTICATE' ||
+      activeAuthOverlay !== null ||
+      !isFocused ||
+      !isAppActive
+    ) {
+      return;
+    }
+    const timer = setInterval(() => {
+      if (latestAuthSnapRef.current) {
+        void syncAuthWindow(latestAuthSnapRef.current);
+      }
+    }, 900);
+    return () => clearInterval(timer);
+  }, [activeAuthOverlay, isAppActive, isFocused, selectedStepType, syncAuthWindow]);
 
   const mapEndpoints = useMemo(() => {
     const filtered = endpoints.filter(
@@ -360,6 +585,55 @@ export function PatientHubScreen({ navigation }: Props) {
     );
     return filtered.length > 0 ? filtered : endpoints;
   }, [endpoints, activeMap.mapId]);
+
+  const floorDirectoryRooms = useMemo(() => {
+    const presRooms = (presentationDoc?.features ?? [])
+      .filter((f) => f.type === 'ROOM' && f.roomPublicVisible !== false)
+      .map((f, idx) => {
+        const label = formatRoomDisplayLabel(f);
+        if (!label) return null;
+        const visual = resolveClinicalRoomStyle({
+          roomType: f.roomType,
+          rawColor: f.color,
+          roomCode: f.roomCode,
+        });
+        return {
+          key: f.id || f.roomCode || `${label}-${idx}`,
+          label,
+          categoryLabel: visual.categoryLabel,
+          dotColor: visual.dotColor,
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+
+    if (presRooms.length > 0) {
+      const uniqueByLabel = new Map<string, (typeof presRooms)[number]>();
+      for (const room of presRooms) {
+        if (!uniqueByLabel.has(room.label.toLowerCase())) {
+          uniqueByLabel.set(room.label.toLowerCase(), room);
+        }
+      }
+      return Array.from(uniqueByLabel.values()).sort((a, b) =>
+        a.label.localeCompare(b.label, 'vi'),
+      );
+    }
+
+    return mapEndpoints
+      .map((ep, idx) => {
+        const label = formatRoomDisplayLabel({
+          label: ep.endpointName,
+          roomCode: ep.endpointCode,
+        });
+        if (!label) return null;
+        return {
+          key: ep.endpointId || ep.endpointCode || `ep-${idx}`,
+          label,
+          categoryLabel: 'Điểm đến',
+          dotColor: '#0284C7',
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+  }, [mapEndpoints, presentationDoc?.features]);
 
   const activeDestinationEndpoint = useMemo(() => {
     if (!planEndpointId && !planEndpointName) return undefined;
@@ -427,41 +701,39 @@ export function PatientHubScreen({ navigation }: Props) {
 
   // Nút SOS hình tròn nổi (kéo thả tự do trên màn hình)
   const handleEmergencySos = useCallback(() => {
-    const hasValidCoords =
-      robotPose &&
-      typeof robotPose.xM === 'number' &&
-      !isNaN(robotPose.xM) &&
-      typeof robotPose.yM === 'number' &&
-      !isNaN(robotPose.yM);
-
-    const hasActiveDestination = Boolean(plannedPath || (guidance && guidance.state !== 'IDLE'));
-    const roomCode = hasActiveDestination ? activeDestinationEndpoint?.endpointCode : undefined;
-    const roomName = hasActiveDestination ? activeDestinationLabel : undefined;
+    const meta = snapshotMetaRef.current;
+    const sosLocation = resolveSosLocationFromRuntime({
+      robotPose,
+      isPoseLive,
+      activeMapId: activeMap?.mapId,
+      robotCurrentMapId: meta.robotCurrentMapId,
+      sessionMapId: meta.sessionMapId,
+      mapAssetHash: meta.mapAssetHash,
+      sessionMapAssetHash: meta.sessionMapAssetHash,
+      observedAt: meta.observedAt,
+    });
 
     console.log('[SOS] Tap nút CẤP CỨU SOS -> mở Emergency', {
+      timestamp: new Date().toISOString(),
       baseUrl: apiClient.getBaseUrl(),
-      mapId: hasValidCoords && activeMap?.mapId ? activeMap.mapId : undefined,
-      hasValidCoords,
-      roomCode,
+      robotId: apiClient.getRobotId() || meta.robotId,
+      activeMapId: activeMap?.mapId ?? null,
+      robotCurrentMapId: meta.robotCurrentMapId,
+      sessionMapId: meta.sessionMapId,
+      poseMapId: robotPose?.mapId ?? null,
+      hasValidPose: sosLocation.hasValidPose,
+      reason: sosLocation.reason,
+      poseAgeMs: sosLocation.poseAgeMs,
+      xM: sosLocation.xM ?? null,
+      yM: sosLocation.yM ?? null,
     });
 
     navigation.navigate('Emergency', {
-      mapId: hasValidCoords && activeMap?.mapId ? activeMap.mapId : undefined,
-      xM: hasValidCoords ? robotPose.xM : undefined,
-      yM: hasValidCoords ? robotPose.yM : undefined,
-      roomCode,
-      roomName,
-      destinationName: roomName,
+      mapId: sosLocation.mapId,
+      xM: sosLocation.xM,
+      yM: sosLocation.yM,
     });
-  }, [
-    activeDestinationEndpoint?.endpointCode,
-    activeDestinationLabel,
-    activeMap?.mapId,
-    guidance,
-    navigation,
-    plannedPath,
-    robotPose,
-  ]);
+  }, [activeMap?.mapId, isPoseLive, navigation, robotPose]);
 
   const handleAuthCompleteOrDismiss = useCallback(
     (
@@ -486,10 +758,16 @@ export function PatientHubScreen({ navigation }: Props) {
   );
 
   const hasActiveRoute = Boolean(plannedPath || (guidance && guidance.state !== 'IDLE'));
-  const padTop = Math.max(insets.top, spacing.sm);
-  const padBottom = Math.max(insets.bottom, spacing.sm);
-  const padLeft = Math.max(insets.left, spacing.lg);
-  const padRight = Math.max(insets.right, spacing.lg);
+  useEffect(() => {
+    if (hasActiveRoute) {
+      setInspectedRoomKey(null);
+    }
+  }, [hasActiveRoute]);
+
+  const padTop = Math.max(insets.top, spacing.xs + 2);
+  const padBottom = Math.max(insets.bottom, spacing.xs + 2);
+  const padLeft = Math.max(insets.left, spacing.md);
+  const padRight = Math.max(insets.right, spacing.md);
 
   return (
     <View
@@ -512,7 +790,7 @@ export function PatientHubScreen({ navigation }: Props) {
       ]}
     >
       {/* ======================================================== */}
-      {/* CỘT TRÁI: BẢN ĐỒ OTTO AMR (GIỮ NGUYÊN TRẠNG THÁI KHI QUÉT)*/}
+      {/* CỘT TRÁI: BẢN ĐỒ BỆNH VIỆN & VỊ TRÍ ROBOT AMR              */}
       {/* ======================================================== */}
       <View style={styles.landscapeMapColumn}>
         <View style={styles.mapCard}>
@@ -526,8 +804,10 @@ export function PatientHubScreen({ navigation }: Props) {
             presentation={presentationDoc}
             token={authToken}
             selectedEndpointId={hasActiveRoute ? planEndpointId : null}
+            highlightedRoomKey={!hasActiveRoute ? inspectedRoomKey : null}
             robotPose={robotPose}
             isPoseLive={isPoseLive}
+            poseEpoch={poseEpoch}
             plannedPath={plannedPath}
             guidance={guidance}
           />
@@ -535,7 +815,7 @@ export function PatientHubScreen({ navigation }: Props) {
       </View>
 
       {/* ======================================================== */}
-      {/* CỘT PHẢI: TOÀN BỘ KHÔNG GIAN DÀNH CHO LỘ TRÌNH CHỈ ĐƯỜNG */}
+      {/* CỘT PHẢI: THÔNG TIN CHỈ ĐƯỜNG HOẶC DANH SÁCH PHÒNG TẦNG  */}
       {/* ======================================================== */}
       <View style={styles.landscapeControlColumn}>
         <ScrollView
@@ -543,29 +823,84 @@ export function PatientHubScreen({ navigation }: Props) {
           contentContainerStyle={styles.infoScrollContent}
           showsVerticalScrollIndicator={false}
         >
-          <View style={styles.infoCard}>
-            <View style={styles.cardHeaderRow}>
-              <View style={styles.sectionIconSquare}>
-                <Ionicons name="trail-sign" size={16} color={colors.textInverse} />
+          {sosNoticeBanner ? (
+            <View style={styles.sosReturnBanner} testID="sos-return-notice-banner">
+              <Ionicons name="information-circle" size={20} color="#B45309" />
+              <View style={{ flex: 1, gap: 2 }}>
+                <AppText style={styles.sosReturnTitle}>{sosNoticeBanner}</AppText>
+                <AppText variant="caption" style={styles.sosReturnSub}>
+                  Tín hiệu SOS vẫn đang được lưu trên hệ thống trực điều dưỡng.
+                </AppText>
               </View>
-              <AppText variant="caption" style={styles.cardHeaderTitle}>
-                LỘ TRÌNH CHỈ ĐƯỜNG
-              </AppText>
-              {!isNavigationActive ? (
-                <Pressable
-                  onPress={() => setManualMapInIdle(false)}
-                  testID="idle-map-show-face-btn"
-                  accessibilityRole="button"
-                  accessibilityLabel="Quay lại giao diện khuôn mặt robot"
-                  style={({ pressed }) => [
-                    styles.faceToggleBtn,
-                    pressed && { opacity: 0.85 },
+              <Pressable
+                onPress={() => setSosNoticeBanner(null)}
+                accessibilityRole="button"
+                accessibilityLabel="Đóng thông báo SOS"
+                hitSlop={8}
+                style={styles.sosReturnDismissBtn}
+              >
+                <Ionicons name="close" size={16} color="#92400E" />
+              </Pressable>
+            </View>
+          ) : null}
+
+          <View style={styles.infoCard}>
+            <View style={styles.cardHeaderBlock}>
+              <View style={styles.cardHeaderTitleRow}>
+                <View style={styles.sectionIconSquare}>
+                  <Ionicons
+                    name={hasActiveRoute ? 'navigate' : 'business-outline'}
+                    size={15}
+                    color={colors.textInverse}
+                  />
+                </View>
+                <AppText
+                  variant="caption"
+                  style={styles.cardHeaderTitle}
+                  numberOfLines={1}
+                >
+                  {hasActiveRoute ? 'DẪN ĐƯỜNG BỆNH VIỆN' : 'BẢN ĐỒ BỆNH VIỆN'}
+                </AppText>
+              </View>
+
+              <View style={styles.cardHeaderActionsRow}>
+                <View
+                  style={[
+                    styles.connBadge,
+                    mqttConnected ? styles.connBadgeOnline : styles.connBadgeOffline,
                   ]}
                 >
-                  <Ionicons name="happy-outline" size={14} color={colors.textInverse} />
-                  <AppText style={styles.faceToggleBtnText}>Mặt robot</AppText>
-                </Pressable>
-              ) : null}
+                  <View
+                    style={[
+                      styles.connBadgeDot,
+                      { backgroundColor: mqttConnected ? '#10B981' : '#F59E0B' },
+                    ]}
+                  />
+                  <AppText
+                    style={[
+                      styles.connBadgeText,
+                      { color: mqttConnected ? '#065F46' : '#92400E' },
+                    ]}
+                  >
+                    {mqttConnected ? 'Trực tuyến' : 'Chờ kết nối'}
+                  </AppText>
+                </View>
+                {!isNavigationActive ? (
+                  <Pressable
+                    onPress={() => setManualMapInIdle(false)}
+                    testID="idle-map-show-face-btn"
+                    accessibilityRole="button"
+                    accessibilityLabel="Quay lại giao diện khuôn mặt robot"
+                    style={({ pressed }) => [
+                      styles.faceToggleBtn,
+                      pressed && { opacity: 0.85 },
+                    ]}
+                  >
+                    <Ionicons name="happy-outline" size={14} color={colors.textInverse} />
+                    <AppText style={styles.faceToggleBtnText}>Mặt robot</AppText>
+                  </Pressable>
+                ) : null}
+              </View>
             </View>
 
             {hasActiveRoute ? (
@@ -578,7 +913,8 @@ export function PatientHubScreen({ navigation }: Props) {
                       </AppText>
                     </View>
                   ) : null}
-                  <View style={{ flex: 1 }}>
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <AppText style={styles.destMiniCaption}>ĐIỂM ĐẾN HIỆN TẠI</AppText>
                     <AppText variant="heading" style={styles.roomNameText} numberOfLines={2}>
                       {activeDestinationLabel}
                     </AppText>
@@ -618,14 +954,113 @@ export function PatientHubScreen({ navigation }: Props) {
                 ) : null}
               </View>
             ) : (
-              <View style={styles.idleRouteNotice}>
-                <Ionicons name="eye-outline" size={20} color={colors.textSecondary} />
-                <View style={{ flex: 1, gap: 4 }}>
-                  <AppText style={styles.idleNoticeTitle}>Chưa có lộ trình chỉ đường</AppText>
-                  <AppText variant="caption" style={styles.idleNoticeSub}>
-                    Bản đồ đang hiển thị vị trí robot theo thời gian thực. Khi nhận nhiệm vụ dẫn đường hoặc giao hàng, lộ trình chỉ dẫn sẽ tự động hiện tại đây.
-                  </AppText>
+              <View style={styles.idleSidebarContent}>
+                <View style={styles.robotStatusCard}>
+                  <View style={styles.robotFloorMeta}>
+                    <Ionicons name="layers-outline" size={15} color={colors.heroSurface} />
+                    <AppText style={styles.robotFloorTitle} numberOfLines={1}>
+                      {activeMap.mapName || 'Bản đồ bệnh viện'}
+                    </AppText>
+                  </View>
+                  <View style={styles.robotStatusBottomRow}>
+                    <View
+                      style={[
+                        styles.poseBadge,
+                        isPoseLive ? styles.poseBadgeLive : styles.poseBadgeWait,
+                      ]}
+                    >
+                      <AppText
+                        style={[
+                          styles.poseBadgeText,
+                          { color: isPoseLive ? '#047857' : '#92400E' },
+                        ]}
+                      >
+                        {isPoseLive ? 'Đã định vị' : 'Chờ vị trí'}
+                      </AppText>
+                    </View>
+                    <AppText
+                      variant="caption"
+                      style={styles.robotCoordsCaption}
+                      numberOfLines={1}
+                    >
+                      {robotPose
+                        ? `X ${robotPose.xM.toFixed(2)}m · Y ${robotPose.yM.toFixed(2)}m`
+                        : 'Đang đồng bộ vị trí...'}
+                    </AppText>
+                  </View>
                 </View>
+
+                {floorDirectoryRooms.length > 0 ? (
+                  <View style={styles.directorySection}>
+                    <View style={styles.directoryHeaderRow}>
+                      <AppText style={styles.directoryTitle} numberOfLines={1}>
+                        KHU VỰC TRÊN BẢN ĐỒ
+                      </AppText>
+                      {inspectedRoomKey ? (
+                        <Pressable
+                          onPress={() => setInspectedRoomKey(null)}
+                          hitSlop={6}
+                        >
+                          <AppText style={styles.directoryClearText}>Bỏ chọn</AppText>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                    <AppText style={styles.directoryHintText}>
+                      Chạm phòng để làm nổi bật trên bản đồ
+                    </AppText>
+
+                    <View style={styles.directoryChipsWrap}>
+                      {floorDirectoryRooms.map((room) => {
+                        const isChecked = inspectedRoomKey === room.key;
+                        return (
+                          <Pressable
+                            key={room.key}
+                            onPress={() =>
+                              setInspectedRoomKey((prev) =>
+                                prev === room.key ? null : room.key,
+                              )
+                            }
+                            accessibilityRole="button"
+                            accessibilityLabel={`Định vị ${room.label} trên bản đồ`}
+                            style={({ pressed }) => [
+                              styles.directoryChip,
+                              isChecked && styles.directoryChipActive,
+                              pressed && { opacity: 0.84 },
+                            ]}
+                          >
+                            <View
+                              style={[
+                                styles.directoryChipDot,
+                                {
+                                  backgroundColor: isChecked ? '#FFFFFF' : room.dotColor,
+                                },
+                              ]}
+                            />
+                            <AppText
+                              style={[
+                                styles.directoryChipLabel,
+                                isChecked && styles.directoryChipLabelActive,
+                              ]}
+                              numberOfLines={1}
+                            >
+                              {room.label}
+                            </AppText>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+                ) : (
+                  <View style={styles.idleRouteNotice}>
+                    <Ionicons name="eye-outline" size={20} color={colors.textSecondary} />
+                    <View style={{ flex: 1, gap: 4 }}>
+                      <AppText style={styles.idleNoticeTitle}>Chưa có lộ trình chỉ đường</AppText>
+                      <AppText variant="caption" style={styles.idleNoticeSub}>
+                        Bản đồ đang hiển thị vị trí robot theo thời gian thực. Khi nhận nhiệm vụ dẫn đường hoặc giao hàng, lộ trình chỉ dẫn sẽ tự động hiện tại đây.
+                      </AppText>
+                    </View>
+                  </View>
+                )}
               </View>
             )}
           </View>
@@ -673,7 +1108,11 @@ export function PatientHubScreen({ navigation }: Props) {
               jobId={activeAuthOverlay.jobId}
               authJobStepId={activeAuthOverlay.authJobStepId}
               sessionId={activeAuthOverlay.sessionId}
-              robotId={activeAuthOverlay.robotId}
+              robotId={
+                activeAuthOverlay.robotId ??
+                snapshotMetaRef.current.robotId ??
+                apiClient.getRobotId()
+              }
               stepCode={activeAuthOverlay.stepCode}
               purpose={activeAuthOverlay.purpose}
               expiresAt={activeAuthOverlay.expiresAt}
@@ -693,6 +1132,11 @@ export function PatientHubScreen({ navigation }: Props) {
               key={`QR:${activeAuthOverlay.jobId}:${activeAuthOverlay.authJobStepId ?? ''}:${activeAuthOverlay.purpose ?? ''}`}
               jobId={activeAuthOverlay.jobId}
               authJobStepId={activeAuthOverlay.authJobStepId}
+              robotId={
+                activeAuthOverlay.robotId ??
+                snapshotMetaRef.current.robotId ??
+                apiClient.getRobotId()
+              }
               stepCode={activeAuthOverlay.stepCode}
               purpose={activeAuthOverlay.purpose}
               expiresAt={activeAuthOverlay.expiresAt}
@@ -746,9 +1190,9 @@ const styles = StyleSheet.create({
     elevation: 6,
   },
   landscapeMapColumn: {
-    flex: 2.3,
+    flex: 2.75,
     height: '100%',
-    paddingRight: spacing.md,
+    paddingRight: spacing.sm + 2,
     justifyContent: 'flex-start',
   },
   mapCard: {
@@ -773,31 +1217,66 @@ const styles = StyleSheet.create({
   },
   infoScrollContent: {
     flexGrow: 1,
-    paddingBottom: 92,
+    gap: spacing.sm,
+    paddingBottom: 96,
+  },
+  sosReturnBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    backgroundColor: '#FFFBEB',
+    borderColor: '#FDE68A',
+    borderWidth: 1,
+    borderRadius: radii.lg,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm + 2,
+  },
+  sosReturnTitle: {
+    color: '#92400E',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  sosReturnSub: {
+    color: '#B45309',
+    fontSize: 11.5,
+    lineHeight: 16,
+  },
+  sosReturnDismissBtn: {
+    padding: 4,
+    borderRadius: 999,
+    backgroundColor: 'rgba(245, 158, 11, 0.14)',
   },
   infoCard: {
     flex: 1,
     backgroundColor: colors.surface,
     borderRadius: radii.xl,
-    padding: spacing.lg,
+    padding: spacing.md,
     borderColor: colors.border,
     borderWidth: 1,
-    gap: spacing.md,
+    gap: spacing.sm + 2,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 2 },
     shadowOpacity: 0.04,
     shadowRadius: 6,
     elevation: 1,
   },
-  cardHeaderRow: {
+  cardHeaderBlock: {
+    gap: 8,
+  },
+  cardHeaderTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.xs,
-    flexWrap: 'wrap',
+    gap: spacing.xs + 2,
+  },
+  cardHeaderActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
   },
   sectionIconSquare: {
-    width: 28,
-    height: 28,
+    width: 26,
+    height: 26,
     borderRadius: radii.xs,
     backgroundColor: colors.heroSurface,
     alignItems: 'center',
@@ -806,8 +1285,148 @@ const styles = StyleSheet.create({
   cardHeaderTitle: {
     flex: 1,
     color: colors.textMuted,
-    fontWeight: '700',
+    fontWeight: '800',
+    fontSize: 12.5,
     letterSpacing: 0.4,
+  },
+  connBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: radii.pill,
+  },
+  connBadgeOnline: {
+    backgroundColor: '#ECFDF5',
+  },
+  connBadgeOffline: {
+    backgroundColor: '#FFFBEB',
+  },
+  connBadgeDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  connBadgeText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  destMiniCaption: {
+    color: colors.heroSurface,
+    fontSize: 10.5,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
+  idleSidebarContent: {
+    gap: spacing.sm + 4,
+  },
+  robotStatusCard: {
+    backgroundColor: '#F8FAFC',
+    borderColor: '#E2E8F0',
+    borderWidth: 1,
+    borderRadius: radii.md,
+    padding: spacing.sm + 2,
+    gap: 6,
+  },
+  robotStatusBottomRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
+  },
+  robotFloorMeta: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  robotFloorTitle: {
+    flex: 1,
+    color: colors.textPrimary,
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  poseBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radii.pill,
+  },
+  poseBadgeLive: {
+    backgroundColor: '#D1FAE5',
+  },
+  poseBadgeWait: {
+    backgroundColor: '#FEF3C7',
+  },
+  poseBadgeText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  robotCoordsCaption: {
+    flex: 1,
+    textAlign: 'right',
+    color: colors.textSecondary,
+    fontSize: 11.5,
+    fontVariant: ['tabular-nums'],
+  },
+  directorySection: {
+    gap: 6,
+  },
+  directoryHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  directoryTitle: {
+    color: colors.textMuted,
+    fontSize: 11.5,
+    fontWeight: '800',
+    letterSpacing: 0.4,
+  },
+  directoryHintText: {
+    color: colors.textSecondary,
+    fontSize: 11,
+    fontWeight: '500',
+  },
+  directoryClearText: {
+    color: colors.heroSurface,
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  directoryChipsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 7,
+  },
+  directoryChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: radii.pill,
+  },
+  directoryChipActive: {
+    backgroundColor: colors.heroSurface,
+    borderColor: colors.heroSurface,
+  },
+  directoryChipDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  directoryChipLabel: {
+    color: colors.textPrimary,
+    fontSize: 12.5,
+    fontWeight: '600',
+    maxWidth: 140,
+  },
+  directoryChipLabelActive: {
+    color: '#FFFFFF',
+    fontWeight: '700',
   },
   faceToggleBtn: {
     flexDirection: 'row',

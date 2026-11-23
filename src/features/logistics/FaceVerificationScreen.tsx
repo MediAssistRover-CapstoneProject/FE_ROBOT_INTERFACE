@@ -3,18 +3,12 @@ import { StyleSheet, View } from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { AppText } from '../../components/ui';
 import { RobotAuthCameraView } from '../../components/RobotAuthCameraView';
-import { robotApiService } from '../../services/api';
+import { apiClient, robotApiService } from '../../services/api';
 import { robotMapService } from '../../services/api/robotMapService';
 import { getServerNowMs } from '../../services/api/serverClock';
 import type { DeliveryAuthPurpose } from '../../services/api/types';
 import { colors, radii, spacing } from '../../theme';
 import { playSuccessTing } from '../../utils/playSuccessTing';
-import {
-  CameraPreviewState,
-  applyCameraPreviewResponse,
-  createInitialCameraPreviewState,
-  evaluateCameraPreviewFreshness,
-} from './cameraPreviewState';
 import {
   FaceAuthController,
   FaceAuthInitialContext,
@@ -22,6 +16,7 @@ import {
   FaceAuthViewState,
   buildFaceAuthSessionKey,
 } from './faceAuthController';
+import { useDeliveryLiveCamera } from './useDeliveryLiveCamera';
 
 export interface FaceVerificationScreenProps {
   jobId?: string | null;
@@ -47,8 +42,6 @@ export interface FaceVerificationScreenProps {
   ) => void;
 }
 
-const CAMERA_PREVIEW_POLL_MS = 650;
-const CAMERA_FRESHNESS_CHECK_MS = 1_000;
 const SUCCESS_DISPLAY_MS = 1_800;
 const EXPIRED_DISMISS_MS = 2_200;
 
@@ -92,9 +85,6 @@ export function FaceVerificationScreen({
   onDismissRef.current = onDismiss;
 
   const initialSessionKey = buildFaceAuthSessionKey(jobId, authJobStepId, sessionId);
-  const [previewState, setPreviewState] = useState<CameraPreviewState>(() =>
-    createInitialCameraPreviewState(initialSessionKey),
-  );
 
   const initialContextRef = useRef<FaceAuthInitialContext | null>(null);
   initialContextRef.current =
@@ -149,8 +139,7 @@ export function FaceVerificationScreen({
     compartmentLocked: true,
   }));
 
-  // 1. Khởi tạo FaceAuthController duy nhất cho cặp (jobId, authJobStepId);
-  // rerender hay tạm ẩn app không làm reset expiresAt hoặc mở trùng phiên.
+  // Khởi tạo FaceAuthController duy nhất cho cặp (jobId, authJobStepId)
   useEffect(() => {
     if (!jobId || !authJobStepId || !initialContextRef.current) {
       controllerRef.current?.dispose();
@@ -215,7 +204,6 @@ export function FaceVerificationScreen({
     };
   }, [authJobStepId, jobId]);
 
-  // Nếu parent nhận một sessionId hoàn toàn mới trên cùng step -> rebind rõ ràng, xóa ảnh cũ.
   useEffect(() => {
     const ctrl = controllerRef.current;
     if (!ctrl || !jobId || !authJobStepId || !sessionId || !initialContextRef.current) return;
@@ -226,92 +214,43 @@ export function FaceVerificationScreen({
       incomingPropKey !== currentCtrlKey
     ) {
       lastBoundPropKeyRef.current = incomingPropKey;
-      setPreviewState(createInitialCameraPreviewState(incomingPropKey));
       ctrl.rebindContext(initialContextRef.current);
     }
   }, [authJobStepId, jobId, sessionId]);
 
-  // Tạm dừng / tiếp tục khi app xuống nền hoặc quay lại mà giữ nguyên deadline expiresAt.
   useEffect(() => {
     controllerRef.current?.setActive(active);
   }, [active]);
 
-  // Xóa ngay khung hình cũ mỗi khi đổi phiên (jobId / authJobStepId / sessionId).
   const activeSessionKey = buildFaceAuthSessionKey(
     viewState.jobId || jobId,
     viewState.authJobStepId || authJobStepId,
     viewState.sessionId ?? sessionId,
   );
-  useEffect(() => {
-    setPreviewState((prev) =>
-      prev.sessionKey === activeSessionKey
-        ? prev
-        : createInitialCameraPreviewState(activeSessionKey),
-    );
-  }, [activeSessionKey]);
+  const cameraSessionKey = [
+    'FACE',
+    (viewState.jobId || jobId || '').trim().toLowerCase(),
+    (viewState.authJobStepId || authJobStepId || '').trim().toLowerCase(),
+  ].join(':');
 
-  // 2. Poll preview camera vật lý từ server (single in-flight, abort khi đổi phiên hoặc rời màn hình).
   const isLiveScanPhase: FaceAuthPhase[] = ['waiting_window', 'scanning', 'verifying'];
-  const shouldPollPreview =
+  const shouldStreamCamera =
     active &&
     Boolean(jobId) &&
     isLiveScanPhase.includes(viewState.phase);
+  const effectiveRobotId = viewState.robotId || robotId || apiClient.getRobotId();
 
-  useEffect(() => {
-    if (!shouldPollPreview || !jobId) return;
-
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let freshnessTimer: ReturnType<typeof setInterval> | null = null;
-    let inFlight = false;
-    let abortCtrl: AbortController | null = null;
-    const requestSessionKey = activeSessionKey;
-
-    freshnessTimer = setInterval(() => {
-      if (cancelled) return;
-      setPreviewState((prev) => evaluateCameraPreviewFreshness(prev, getServerNowMs()));
-    }, CAMERA_FRESHNESS_CHECK_MS);
-
-    const pollPreview = async () => {
-      if (cancelled || inFlight) return;
-      inFlight = true;
-      let nextDelay = CAMERA_PREVIEW_POLL_MS;
-      abortCtrl = new AbortController();
-      try {
-        const res = await robotMapService.fetchJobCameraPreview(jobId, abortCtrl.signal);
-        if (cancelled) return;
-        setPreviewState((prev) =>
-          applyCameraPreviewResponse(prev, res, getServerNowMs(), requestSessionKey),
-        );
-        if (
-          res.status === 404 ||
-          res.status === 401 ||
-          res.status === 403 ||
-          res.status === 0 ||
-          res.status >= 500
-        ) {
-          nextDelay = 2_500;
-        }
-      } finally {
-        abortCtrl = null;
-        inFlight = false;
-        if (!cancelled) {
-          timer = setTimeout(() => {
-            void pollPreview();
-          }, nextDelay);
-        }
-      }
-    };
-
-    void pollPreview();
-    return () => {
-      cancelled = true;
-      abortCtrl?.abort();
-      abortCtrl = null;
-      if (timer) clearTimeout(timer);
-      if (freshnessTimer) clearInterval(freshnessTimer);
-    };
-  }, [activeSessionKey, jobId, shouldPollPreview]);
+  const {
+    previewState,
+    streamConfig,
+    handleStreamEvent,
+    handleStreamError,
+    reconnect,
+  } = useDeliveryLiveCamera({
+    active: shouldStreamCamera,
+    robotId: effectiveRobotId,
+    sessionKey: cameraSessionKey,
+  });
 
   if (!jobId || !authJobStepId) {
     return (
@@ -360,9 +299,7 @@ export function FaceVerificationScreen({
     <RobotAuthCameraView
       mode="face"
       testID="face-verify-wait-screen"
-      preview={previewState.sessionKey === activeSessionKey
-        ? previewState
-        : createInitialCameraPreviewState(activeSessionKey)}
+      preview={previewState}
       title={legLabel}
       remainingSec={viewState.remainingSec}
       elapsedSec={viewState.elapsedSec}
@@ -370,6 +307,11 @@ export function FaceVerificationScreen({
       feedbackMessage={viewState.feedbackMessage}
       isOffline={viewState.isOffline}
       expired={viewState.phase === 'expired'}
+      onReconnect={reconnect}
+      liveStreamHtml={streamConfig?.html ?? null}
+      liveStreamKey={streamConfig?.reloadKey ?? null}
+      onLiveStreamMessage={handleStreamEvent}
+      onLiveStreamError={handleStreamError}
     />
   );
 }

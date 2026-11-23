@@ -1,5 +1,11 @@
 export type RootStackParamList = {
-  Home: undefined;
+  Home:
+    | {
+        showMap?: boolean;
+        sosReturnNotice?: string;
+        sosReturnAt?: number;
+      }
+    | undefined;
   Destinations: { mode: 'directions' | 'escort' };
   Navigation: { taskId: string };
   Assistant: undefined;

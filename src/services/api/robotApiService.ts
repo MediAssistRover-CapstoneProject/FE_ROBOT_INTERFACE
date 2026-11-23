@@ -214,18 +214,43 @@ class RobotApiService {
       xM: hasValidCoords ? roundCoordMeters(xM) : undefined,
       yM: hasValidCoords ? roundCoordMeters(yM) : undefined,
     };
+    const requestId = generateUuid();
     const opKey = operationKey || generateUuid();
     const envelope = createPiEnvelope('EMERGENCY_SOS', payload, {
       robotId,
       operationKey: opKey,
     });
-    return apiClient.request<SosResponse>('/api/v1/pi/incidents/sos', {
+    console.log('[SOS API] Gửi POST /api/v1/pi/incidents/sos', {
+      timestamp: new Date().toISOString(),
+      requestId,
+      correlationId: envelope.correlationId,
+      operationKey: opKey,
+      robotId,
+      mapId: payload.mapId ?? null,
+      xM: payload.xM ?? null,
+      yM: payload.yM ?? null,
+    });
+    const res = await apiClient.request<SosResponse>('/api/v1/pi/incidents/sos', {
       method: 'POST',
       headers: {
+        'X-Request-ID': requestId,
         'Idempotency-Key': opKey,
       },
       body: envelope,
     });
+    console.log('[SOS API] Kết quả POST /api/v1/pi/incidents/sos', {
+      timestamp: new Date().toISOString(),
+      requestId,
+      correlationId: envelope.correlationId,
+      operationKey: opKey,
+      incidentId: res?.incident?.incidentId ?? null,
+      alertId: res?.alertId ?? null,
+      serviceRequestId: res?.serviceRequestId ?? null,
+      mapId: res?.incident?.mapId ?? null,
+      sosRoutingStatus: res?.incident?.sosRoutingStatus ?? null,
+      sosResponderAccountId: res?.incident?.sosResponderAccountId ?? null,
+    });
+    return res;
   }
 
   public async getIncidentStatus(incidentId: string): Promise<DeviceIncidentStatusResponse> {

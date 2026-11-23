@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
@@ -12,18 +12,34 @@ import Svg, {
   Defs,
   G,
   Line,
+  LinearGradient,
   Pattern,
   Polygon,
   Polyline,
   Rect,
+  Stop,
   Text as SvgText,
 } from 'react-native-svg';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { NavigationGuidanceBanner } from './NavigationGuidanceBanner';
 import {
+  computeMapScaleBar,
+  computeOrthogonalSnappedRotationDeg,
+  createOrthogonalAxisSnapper,
+  formatRoomDisplayLabel,
+  layoutRoomLabelInBox,
+  resolveClinicalRoomStyle,
+} from './mapPalette';
+import {
   NavigationGuidanceResult,
   guidanceSymbol,
 } from '../../features/navigation/navigationGuidance';
+import {
+  PoseInterpolator,
+  RenderedPoseState,
+  parseFiniteCoord,
+  parseFiniteYaw,
+} from '../../features/navigation/poseInterpolation';
 import {
   analyzeSlamMapGeometry,
   decodePngGrayscale,
@@ -37,8 +53,11 @@ export interface MapRobotPose {
   yM: number;
   yawRad: number;
   fresh?: boolean;
-  capturedAt?: string;
+  capturedAt?: string | null;
+  receivedAt?: string | null;
   localizationConfidence?: number;
+  navigationSessionId?: string | null;
+  initializationRevision?: number | null;
 }
 
 export interface MapPlanPoint {
@@ -52,6 +71,7 @@ export interface MapResponse {
   mapCode?: string;
   versionNo?: number;
   mapName: string;
+  status?: string;
   widthM?: number;
   heightM?: number;
   resolutionMPerPixel?: number;
@@ -130,6 +150,62 @@ export interface PresentationDocument {
   source?: PresentationSource | null;
 }
 
+function intersectRayPolygonSpan(
+  pts: ReadonlyArray<{ x: number; y: number }>,
+  axis: 'x' | 'y',
+  fixedCoord: number,
+): [number, number] | null {
+  if (pts.length < 3) return null;
+  const hits: number[] = [];
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    if (!a || !b) continue;
+    const u1 = axis === 'x' ? a.x : a.y;
+    const v1 = axis === 'x' ? a.y : a.x;
+    const u2 = axis === 'x' ? b.x : b.y;
+    const v2 = axis === 'x' ? b.y : b.x;
+    if ((u1 <= fixedCoord && u2 > fixedCoord) || (u2 <= fixedCoord && u1 > fixedCoord)) {
+      const t = (fixedCoord - u1) / (u2 - u1);
+      hits.push(v1 + t * (v2 - v1));
+    }
+  }
+  if (hits.length < 2) return null;
+  hits.sort((a, b) => a - b);
+  return [hits[0]!, hits[hits.length - 1]!];
+}
+
+function computePolygonLabelBox(pts: ReadonlyArray<{ x: number; y: number }>): {
+  cx: number;
+  cy: number;
+  width: number;
+  height: number;
+} {
+  const minX = Math.min(...pts.map((p) => p.x));
+  const maxX = Math.max(...pts.map((p) => p.x));
+  const minY = Math.min(...pts.map((p) => p.y));
+  const maxY = Math.max(...pts.map((p) => p.y));
+  const bboxW = Math.max(10, maxX - minX);
+  const bboxH = Math.max(10, maxY - minY);
+  const avgX = pts.reduce((s, p) => s + p.x, 0) / pts.length;
+  const avgY = pts.reduce((s, p) => s + p.y, 0) / pts.length;
+
+  const vSpan = intersectRayPolygonSpan(pts, 'x', avgX);
+  const cy = vSpan ? (vSpan[0] + vSpan[1]) / 2 : avgY;
+  const hAtCx = vSpan ? Math.max(8, vSpan[1] - vSpan[0]) : bboxH;
+
+  const hSpan = intersectRayPolygonSpan(pts, 'y', cy);
+  const cx = hSpan ? (hSpan[0] + hSpan[1]) / 2 : avgX;
+  const wAtCy = hSpan ? Math.max(8, hSpan[1] - hSpan[0]) : bboxW;
+
+  return {
+    cx,
+    cy,
+    width: Math.min(bboxW, wAtCy),
+    height: Math.min(bboxH, hAtCx),
+  };
+}
+
 export interface BackendHospitalMapProps {
   map: MapResponse;
   metadata?: Record<string, any> | null;
@@ -138,9 +214,11 @@ export interface BackendHospitalMapProps {
   presentation?: PresentationDocument | null;
   token?: string | null;
   selectedEndpointId?: string | null;
+  highlightedRoomKey?: string | null;
   onSelectEndpoint?: (endpoint: EndpointResponse) => void;
   robotPose?: MapRobotPose | null;
   isPoseLive?: boolean;
+  poseEpoch?: number;
   plannedPath?: MapPlanPoint[] | null;
   customImageUrl?: string;
   guidance?: NavigationGuidanceResult | null;
@@ -149,6 +227,7 @@ export interface BackendHospitalMapProps {
   onAutoAlignReady?: (align: SlamAutoAlignResult | null) => void;
   interactive?: boolean;
   skipImageFetch?: boolean;
+  showMapChrome?: boolean;
 }
 
 interface MapPoint {
@@ -156,7 +235,7 @@ interface MapPoint {
   y: number;
 }
 
-type MapFilterMode = 'otto_cad' | 'otto_dark' | 'raw';
+type MapThemeMode = 'clinical_light' | 'clinical_dark';
 
 const readPoint = (value: any): MapPoint | null => {
   if (Array.isArray(value) && value.length >= 2) {
@@ -203,9 +282,11 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
   presentation,
   token,
   selectedEndpointId,
+  highlightedRoomKey,
   onSelectEndpoint,
   robotPose,
   isPoseLive = false,
+  poseEpoch,
   plannedPath,
   customImageUrl,
   guidance,
@@ -214,13 +295,15 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
   onAutoAlignReady,
   interactive = true,
   skipImageFetch = false,
+  showMapChrome = true,
 }) => {
   const [isLoadingImage, setIsLoadingImage] = useState(true);
   const [imageFailed, setImageFailed] = useState(false);
   const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number } | null>(null);
   const [autoAlign, setAutoAlign] = useState<SlamAutoAlignResult | null>(null);
-  const [filterMode, setFilterMode] = useState<MapFilterMode>('raw');
+  const [mapTheme, setMapTheme] = useState<MapThemeMode>('clinical_light');
+  const isDark = mapTheme === 'clinical_dark';
 
   const presDoc = useMemo<PresentationDocument | null>(() => {
     if (!presentation) return null;
@@ -360,16 +443,69 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
 
   const validRobotPose = useMemo(() => {
     if (!robotPose) return null;
-    const xM = Number(robotPose.xM);
-    const yM = Number(robotPose.yM);
-    if (!Number.isFinite(xM) || !Number.isFinite(yM)) return null;
+    const xM = parseFiniteCoord(robotPose.xM);
+    const yM = parseFiniteCoord(robotPose.yM);
+    if (xM === null || yM === null) return null;
     return {
       ...robotPose,
       xM,
       yM,
-      yawRad: Number(robotPose.yawRad) || 0,
+      yawRad: parseFiniteYaw(robotPose.yawRad, 0),
     };
   }, [robotPose]);
+
+  const poseInterpolatorRef = useRef<PoseInterpolator | null>(null);
+  if (!poseInterpolatorRef.current) {
+    poseInterpolatorRef.current = new PoseInterpolator();
+  }
+  const [interpolatedRobotPose, setInterpolatedRobotPose] = useState<RenderedPoseState | null>(null);
+
+  useEffect(() => {
+    const interpolator = poseInterpolatorRef.current!;
+    let rafId: number | null = null;
+    let cancelled = false;
+
+    const initial = interpolator.pushSample(validRobotPose, {
+      isPoseLive,
+      nowMs: Date.now(),
+      poseEpoch,
+      navigationSessionId: validRobotPose?.navigationSessionId,
+      initializationRevision: validRobotPose?.initializationRevision,
+    });
+    setInterpolatedRobotPose(initial);
+
+    if (
+      !validRobotPose ||
+      !isPoseLive ||
+      !interpolator.isAnimating(Date.now()) ||
+      typeof requestAnimationFrame !== 'function'
+    ) {
+      return;
+    }
+
+    const tick = () => {
+      if (cancelled) return;
+      const nowMs = Date.now();
+      const sampled = interpolator.sampleAt(nowMs);
+      setInterpolatedRobotPose(sampled);
+      if (interpolator.isAnimating(nowMs)) {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        rafId = null;
+      }
+    };
+
+    rafId = requestAnimationFrame(tick);
+
+    return () => {
+      cancelled = true;
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+    };
+  }, [isPoseLive, poseEpoch, validRobotPose]);
+
+  const markerRobotPose = validRobotPose ? (interpolatedRobotPose ?? validRobotPose) : null;
 
   const geometry = useMemo(() => {
     const resolution = Math.max(
@@ -439,14 +575,22 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
     const cosO = Math.cos(originYaw);
     const sinO = Math.sin(originYaw);
 
-    // Góc xoay chuẩn từ bản đồ /presentation/published hoặc căn chỉnh tường SLAM (-4.5°)
+    // Tự động căn thẳng trục ngang/dọc theo góc tường thật khi có sơ đồ presentation
     const docRotation = presDoc?.rotationDegrees;
-    const rotationDeg =
+    const rawBaseRotation =
       hasPresentation && typeof docRotation === 'number' && Number.isFinite(docRotation)
         ? docRotation
         : autoAlign
         ? autoAlign.rotationDeg
         : -4.5;
+    const rotationDeg = hasPresentation
+      ? computeOrthogonalSnappedRotationDeg({
+          features: presentationFeatures,
+          resolutionMPerPixel: resolution,
+          heightPx: pixelHeight,
+          baseRotationDeg: rawBaseRotation,
+        })
+      : rawBaseRotation;
     const rotationRad = (rotationDeg * Math.PI) / 180;
     const cosR = Math.cos(rotationRad);
     const sinR = Math.sin(rotationRad);
@@ -477,6 +621,49 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
       return uvToRotatedCenter(u, v);
     };
 
+    const rotatedPresentation = hasPresentation
+      ? presentationFeatures.map((feature) => ({
+          type: feature.type,
+          closed: feature.type === 'ROOM' || feature.type === 'CORRIDOR',
+          points: feature.points.map((p) => {
+            const { rx, ry } = presentationToRotatedCenter(p);
+            return { x: rx, y: ry };
+          }),
+        }))
+      : [];
+
+    let rawPresSpanX = 120;
+    let rawPresSpanY = 120;
+    if (rotatedPresentation.length > 0) {
+      let rXMin = Infinity;
+      let rXMax = -Infinity;
+      let rYMin = Infinity;
+      let rYMax = -Infinity;
+      rotatedPresentation.forEach((f) => {
+        f.points.forEach((p) => {
+          if (p.x < rXMin) rXMin = p.x;
+          if (p.x > rXMax) rXMax = p.x;
+          if (p.y < rYMin) rYMin = p.y;
+          if (p.y > rYMax) rYMax = p.y;
+        });
+      });
+      if (Number.isFinite(rXMin) && Number.isFinite(rXMax)) {
+        rawPresSpanX = Math.max(10, rXMax - rXMin);
+      }
+      if (Number.isFinite(rYMin) && Number.isFinite(rYMax)) {
+        rawPresSpanY = Math.max(10, rYMax - rYMin);
+      }
+    }
+
+    // Chuẩn hóa các góc tường/phòng vẽ tay hơi lệch thành hình chữ nhật ngay ngắn
+    const snapper = hasPresentation
+      ? createOrthogonalAxisSnapper({
+          rotatedPolylines: rotatedPresentation,
+          spanX: rawPresSpanX,
+          spanY: rawPresSpanY,
+        })
+      : { snapX: (v: number) => v, snapY: (v: number) => v };
+
     let xMin = hasPresentation ? Infinity : autoAlign ? autoAlign.xMin : -pixelWidth * 0.45;
     let xMax = hasPresentation ? -Infinity : autoAlign ? autoAlign.xMax : pixelWidth * 0.45;
     let yMin = hasPresentation ? Infinity : autoAlign ? autoAlign.yMin : -pixelHeight * 0.42;
@@ -490,10 +677,9 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
     };
 
     if (hasPresentation) {
-      presentationFeatures.forEach((feature) => {
+      rotatedPresentation.forEach((feature) => {
         feature.points.forEach((p) => {
-          const { rx, ry } = presentationToRotatedCenter(p);
-          expandRotated(rx, ry, 3);
+          expandRotated(snapper.snapX(p.x), snapper.snapY(p.y), 1.5);
         });
       });
     }
@@ -523,20 +709,36 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
       yMax = pixelHeight * 0.42;
     }
 
-    // Khoảng đệm đối xứng gọn quanh bản đồ để hiển thị to, rõ và cân chính giữa
-    const pad = 2;
-    xMin -= pad;
-    xMax += pad;
-    yMin -= pad;
-    yMax += pad;
+    // Lề gọn cân đối để sơ đồ phủ tối đa diện tích khung hiển thị
+    const rawSpanX = Math.max(10, xMax - xMin);
+    const rawSpanY = Math.max(10, yMax - yMin);
+    const padX = Math.max(3, rawSpanX * 0.032);
+    const padY = Math.max(3, rawSpanY * 0.032);
+    xMin -= padX;
+    xMax += padX;
+    yMin -= padY;
+    yMax += padY;
 
-    const viewWidth = Math.max(10, xMax - xMin);
-    const viewHeight = Math.max(10, yMax - yMin);
+    const baseViewWidth = Math.max(10, xMax - xMin);
+    const baseViewHeight = Math.max(10, yMax - yMin);
+    const naturalAspect = baseViewWidth / baseViewHeight;
+    const availW = viewportSize && viewportSize.width > 12 ? viewportSize.width - 8 : 0;
+    const availH = viewportSize && viewportSize.height > 12 ? viewportSize.height - 8 : 0;
+    const containerAspect = availW > 0 && availH > 0 ? availW / availH : naturalAspect;
+
+    // Mở rộng chiều ngang sơ đồ vector theo khung landscape tablet để tận dụng khoảng trống hai bên
+    const stretchX =
+      hasPresentation && containerAspect > naturalAspect
+        ? Math.min(1.65, Math.max(1, containerAspect / naturalAspect))
+        : 1;
+
+    const viewWidth = baseViewWidth * stretchX;
+    const viewHeight = baseViewHeight;
 
     const toViewPixel = (point: MapPoint) => {
       const { rx, ry, rawU, rawV } = worldToRotatedCenter(point);
       return {
-        x: rx - xMin,
+        x: (rx - xMin) * stretchX,
         y: ry - yMin,
         rawU,
         rawV,
@@ -545,9 +747,11 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
 
     const presentationToViewPixel = (point: MapPoint) => {
       const { rx, ry, rawU, rawV } = presentationToRotatedCenter(point);
+      const sx = snapper.snapX(rx);
+      const sy = snapper.snapY(ry);
       return {
-        x: rx - xMin,
-        y: ry - yMin,
+        x: (sx - xMin) * stretchX,
+        y: sy - yMin,
         rawU,
         rawV,
       };
@@ -555,7 +759,10 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
 
     const toViewHeadingRad = (yawRad: number) => {
       const safeYaw = Number.isFinite(yawRad) ? yawRad : 0;
-      return -(safeYaw - originYaw) + rotationRad;
+      const theta = -(safeYaw - originYaw) + rotationRad;
+      return stretchX === 1
+        ? theta
+        : Math.atan2(Math.sin(theta), stretchX * Math.cos(theta));
     };
 
     return {
@@ -567,6 +774,8 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
       originYaw,
       rotationDeg,
       rotationRad,
+      stretchX,
+      baseViewWidth,
       xMin,
       xMax,
       yMin,
@@ -588,14 +797,13 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
     presentationFeatures,
     validPlannedPath,
     validRobotPose,
+    viewportSize,
     visibleEndpoints,
     visibleZones,
   ]);
 
-  const cycleFilterMode = () => {
-    setFilterMode((prev) =>
-      prev === 'otto_cad' ? 'otto_dark' : prev === 'otto_dark' ? 'raw' : 'otto_cad'
-    );
+  const toggleMapTheme = () => {
+    setMapTheme((prev) => (prev === 'clinical_light' ? 'clinical_dark' : 'clinical_light'));
   };
 
   const viewWidth = geometry.viewWidth;
@@ -617,24 +825,111 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
     return { width: w, height: w / aspectRatio };
   }, [aspectRatio, viewportSize]);
 
+  const scaleBar = useMemo(() => {
+    if (!fittedBox) return null;
+    return computeMapScaleBar({
+      resolutionMPerPixel: geometry.resolution,
+      viewWidth: geometry.baseViewWidth,
+      canvasWidthPx: fittedBox.width,
+      maxWidthPx: 76,
+    });
+  }, [fittedBox, geometry.baseViewWidth, geometry.resolution]);
+
   const imageWidthPct = (geometry.pixelWidth / viewWidth) * 100;
   const imageHeightPct = (geometry.pixelHeight / viewHeight) * 100;
   const imageLeftPct = ((-geometry.xMin - geometry.pixelWidth / 2) / viewWidth) * 100;
   const imageTopPct = ((-geometry.yMin - geometry.pixelHeight / 2) / viewHeight) * 100;
 
   const gridStepPx = Math.max(12, 1 / geometry.resolution);
-  const mapBgColor =
-    filterMode === 'otto_dark'
-      ? '#1E242B'
-      : hasPresentation
-      ? presDoc?.backgroundColor || '#F8FAFC'
-      : '#E5E7EB';
+  const mapBgColor = isDark ? '#0F172A' : hasPresentation ? '#EEF3F8' : '#E2E8F0';
+  const hudPillBg = isDark ? 'rgba(15, 23, 42, 0.90)' : 'rgba(255, 255, 255, 0.94)';
+  const hudPillBorder = isDark ? 'rgba(148, 163, 184, 0.28)' : '#CBD5E1';
+  const hudTextColor = isDark ? '#F8FAFC' : '#0F172A';
+  const hudSubTextColor = isDark ? '#94A3B8' : '#475569';
 
   return (
-    <View
-      style={[styles.outerWrapper, { backgroundColor: mapBgColor }]}
-      pointerEvents={interactive ? 'auto' : 'none'}
-    >
+    <View style={[styles.outerWrapper, { backgroundColor: mapBgColor }]}>
+      {/* Thanh tiêu đề bản đồ đặt riêng phía trên để giải phóng 100% khung bản đồ */}
+      {showMapChrome && (
+        <View
+          style={[
+            styles.mapTopBar,
+            {
+              backgroundColor: isDark ? '#0B1220' : '#FFFFFF',
+              borderBottomColor: isDark ? '#1E293B' : '#E2E8F0',
+            },
+          ]}
+        >
+          <View style={styles.mapTopLeft}>
+            <Ionicons name="map-outline" size={14} color={isDark ? '#38BDF8' : '#0284C7'} />
+            <Text style={[styles.hudFloorName, { color: hudTextColor }]} numberOfLines={1}>
+              {map.mapName || 'Bản đồ tầng'}
+            </Text>
+            <View style={styles.hudDivider} />
+            <View
+              style={[
+                styles.hudLiveDot,
+                { backgroundColor: isPoseLive ? '#10B981' : '#F59E0B' },
+              ]}
+            />
+            <Text style={[styles.hudStatusText, { color: hudSubTextColor }]}>
+              {isPoseLive ? 'Trực tiếp' : 'Chờ vị trí'}
+            </Text>
+          </View>
+
+          <View style={styles.hudRightCluster}>
+            {scaleBar && (
+              <View
+                style={[
+                  styles.topScalePill,
+                  { backgroundColor: hudPillBg, borderColor: hudPillBorder },
+                ]}
+              >
+                <Text style={[styles.topScaleText, { color: hudTextColor }]}>
+                  {scaleBar.label}
+                </Text>
+                <View
+                  style={[
+                    styles.scaleBracket,
+                    { width: Math.min(48, Math.max(26, scaleBar.widthPx * 0.72)), borderColor: hudTextColor },
+                  ]}
+                />
+              </View>
+            )}
+
+            <TouchableOpacity
+              onPress={toggleMapTheme}
+              accessibilityRole="button"
+              accessibilityLabel="Đổi giao diện bản đồ sáng tối"
+              activeOpacity={0.8}
+              style={[
+                styles.hudThemeButton,
+                { backgroundColor: hudPillBg, borderColor: hudPillBorder },
+              ]}
+            >
+              <Ionicons
+                name={isDark ? 'sunny' : 'moon'}
+                size={12}
+                color={isDark ? '#FBBF24' : '#0F172A'}
+              />
+              <Text style={[styles.hudThemeLabel, { color: hudTextColor }]}>
+                {isDark ? 'Sáng' : 'Tối'}
+              </Text>
+            </TouchableOpacity>
+
+            <View
+              style={[
+                styles.hudCompassPill,
+                { backgroundColor: hudPillBg, borderColor: hudPillBorder },
+              ]}
+            >
+              <Ionicons name="compass-outline" size={12} color={isDark ? '#38BDF8' : '#0284C7'} />
+              <Text style={[styles.hudCompassText, { color: hudTextColor }]}>N</Text>
+            </View>
+          </View>
+        </View>
+      )}
+
       {/* Banner chỉ dẫn điều hướng đặt gọn phía trên bản đồ để không che khuất phòng/tường */}
       {guidance && guidance.state !== 'IDLE' && (
         <NavigationGuidanceBanner
@@ -657,7 +952,10 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
           }
         }}
       >
-        <View style={styles.canvasCenterLayer}>
+        <View
+          style={styles.canvasCenterLayer}
+          pointerEvents={interactive ? 'auto' : 'none'}
+        >
           {fittedBox && (
             <View
               style={[
@@ -665,755 +963,968 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                 { width: fittedBox.width, height: fittedBox.height, backgroundColor: mapBgColor },
               ]}
             >
-              {!hasPresentation && <View style={styles.gridBackground} />}
+              {!hasPresentation && (
+                <View
+                  style={[
+                    styles.gridBackground,
+                    { backgroundColor: isDark ? '#1E293B' : '#CBD5E1' },
+                  ]}
+                />
+              )}
 
-        {!hasPresentation && !skipImageFetch && !imageFailed && (
-          <Image
-            source={mapImageSource}
-            resizeMode="stretch"
-            style={[
-              styles.rotatedMapImage,
-              {
-                width: `${imageWidthPct}%`,
-                height: `${imageHeightPct}%`,
-                left: `${imageLeftPct}%`,
-                top: `${imageTopPct}%`,
-                opacity: filterMode === 'otto_dark' ? 0.88 : 1,
-                transform: [{ rotate: `${geometry.rotationDeg}deg` }],
-              },
-            ]}
-            onLoad={(event) => {
-              const src = event.nativeEvent?.source;
-              if (src?.width && src?.height) {
-                setNaturalSize((prev) => prev || { width: src.width, height: src.height });
-              }
-              setIsLoadingImage(false);
-            }}
-            onLoadEnd={() => setIsLoadingImage(false)}
-            onError={() => {
-              setImageFailed(true);
-              setIsLoadingImage(false);
-            }}
-          />
-        )}
+              {!hasPresentation && !skipImageFetch && !imageFailed && (
+                <Image
+                  source={mapImageSource}
+                  resizeMode="stretch"
+                  style={[
+                    styles.rotatedMapImage,
+                    {
+                      width: `${imageWidthPct}%`,
+                      height: `${imageHeightPct}%`,
+                      left: `${imageLeftPct}%`,
+                      top: `${imageTopPct}%`,
+                      opacity: isDark ? 0.85 : 1,
+                      transform: [{ rotate: `${geometry.rotationDeg}deg` }],
+                    },
+                  ]}
+                  onLoad={(event) => {
+                    const src = event.nativeEvent?.source;
+                    if (src?.width && src?.height) {
+                      setNaturalSize((prev) => prev || { width: src.width, height: src.height });
+                    }
+                    setIsLoadingImage(false);
+                  }}
+                  onLoadEnd={() => setIsLoadingImage(false)}
+                  onError={() => {
+                    setImageFailed(true);
+                    setIsLoadingImage(false);
+                  }}
+                />
+              )}
 
-        {!hasPresentation && filterMode !== 'raw' && (
-          <View
-            pointerEvents="none"
-            style={[
-              styles.fullSize,
-              filterMode === 'otto_cad' ? styles.ottoCadTint : styles.ottoDarkTint,
-            ]}
-          />
-        )}
+              {!hasPresentation && (
+                <View
+                  pointerEvents="none"
+                  style={[
+                    styles.fullSize,
+                    isDark ? styles.ottoDarkTint : styles.ottoCadTint,
+                  ]}
+                />
+              )}
 
-        <Svg
-          width="100%"
-          height="100%"
-          viewBox={`0 0 ${viewWidth} ${viewHeight}`}
-          preserveAspectRatio="xMidYMid meet"
-          style={styles.fullSize}
-        >
-          <Defs>
-            <Pattern
-              id="ottoCadGrid"
-              width={gridStepPx}
-              height={gridStepPx}
-              patternUnits="userSpaceOnUse"
-            >
-              <Line
-                x1="0"
-                y1="0"
-                x2={gridStepPx}
-                y2="0"
-                stroke={
-                  filterMode === 'otto_dark'
-                    ? 'rgba(56, 189, 248, 0.14)'
-                    : 'rgba(14, 116, 144, 0.11)'
-                }
-                strokeWidth="0.45"
-              />
-              <Line
-                x1="0"
-                y1="0"
-                x2="0"
-                y2={gridStepPx}
-                stroke={
-                  filterMode === 'otto_dark'
-                    ? 'rgba(56, 189, 248, 0.14)'
-                    : 'rgba(14, 116, 144, 0.11)'
-                }
-                strokeWidth="0.45"
-              />
-            </Pattern>
+              <Svg
+                width="100%"
+                height="100%"
+                viewBox={`0 0 ${viewWidth} ${viewHeight}`}
+                preserveAspectRatio="xMidYMid meet"
+                style={styles.fullSize}
+              >
+                <Defs>
+                  <Pattern
+                    id="clinicalGridPattern"
+                    width={gridStepPx}
+                    height={gridStepPx}
+                    patternUnits="userSpaceOnUse"
+                  >
+                    <Line
+                      x1="0"
+                      y1="0"
+                      x2={gridStepPx}
+                      y2="0"
+                      stroke={
+                        isDark
+                          ? 'rgba(148, 163, 184, 0.14)'
+                          : 'rgba(148, 163, 184, 0.24)'
+                      }
+                      strokeWidth="0.4"
+                    />
+                    <Line
+                      x1="0"
+                      y1="0"
+                      x2="0"
+                      y2={gridStepPx}
+                      stroke={
+                        isDark
+                          ? 'rgba(148, 163, 184, 0.14)'
+                          : 'rgba(148, 163, 184, 0.24)'
+                      }
+                      strokeWidth="0.4"
+                    />
+                  </Pattern>
 
-            <Pattern
-              id="ottoHazardStripe"
-              width="6"
-              height="6"
-              patternUnits="userSpaceOnUse"
-              patternTransform="rotate(45)"
-            >
-              <Rect width="6" height="6" fill="rgba(239, 68, 68, 0.18)" />
-              <Line
-                x1="0"
-                y1="0"
-                x2="0"
-                y2="6"
-                stroke="rgba(220, 38, 38, 0.52)"
-                strokeWidth="2.2"
-              />
-            </Pattern>
+                  <LinearGradient id="robotLidarCone" x1="0%" y1="50%" x2="100%" y2="50%">
+                    <Stop
+                      offset="0%"
+                      stopColor={isPoseLive ? '#22D3EE' : '#94A3B8'}
+                      stopOpacity={isPoseLive ? '0.38' : '0.18'}
+                    />
+                    <Stop
+                      offset="100%"
+                      stopColor={isPoseLive ? '#22D3EE' : '#94A3B8'}
+                      stopOpacity="0"
+                    />
+                  </LinearGradient>
 
-            <Pattern
-              id="ottoSpeedPattern"
-              width="5"
-              height="5"
-              patternUnits="userSpaceOnUse"
-              patternTransform="rotate(-30)"
-            >
-              <Rect width="5" height="5" fill="rgba(14, 165, 233, 0.18)" />
-              <Line
-                x1="0"
-                y1="0"
-                x2="0"
-                y2="5"
-                stroke="rgba(2, 132, 199, 0.36)"
-                strokeWidth="1.4"
-              />
-            </Pattern>
-          </Defs>
+                  <Pattern
+                    id="ottoHazardStripe"
+                    width="6"
+                    height="6"
+                    patternUnits="userSpaceOnUse"
+                    patternTransform="rotate(45)"
+                  >
+                    <Rect width="6" height="6" fill="rgba(239, 68, 68, 0.18)" />
+                    <Line
+                      x1="0"
+                      y1="0"
+                      x2="0"
+                      y2="6"
+                      stroke="rgba(220, 38, 38, 0.52)"
+                      strokeWidth="2.2"
+                    />
+                  </Pattern>
 
-          {(hasPresentation || filterMode !== 'raw') && (
-            <Rect
-              x="0"
-              y="0"
-              width={viewWidth}
-              height={viewHeight}
-              fill="url(#ottoCadGrid)"
-            />
-          )}
+                  <Pattern
+                    id="ottoSpeedPattern"
+                    width="5"
+                    height="5"
+                    patternUnits="userSpaceOnUse"
+                    patternTransform="rotate(-30)"
+                  >
+                    <Rect width="5" height="5" fill="rgba(14, 165, 233, 0.18)" />
+                    <Line
+                      x1="0"
+                      y1="0"
+                      x2="0"
+                      y2="5"
+                      stroke="rgba(2, 132, 199, 0.36)"
+                      strokeWidth="1.4"
+                    />
+                  </Pattern>
+                </Defs>
 
-          {/* Sơ đồ vector chuẩn kiến trúc từ GET /maps/{mapId}/presentation/published */}
-          {hasPresentation &&
-            presentationFeatures
-              .slice()
-              .sort((a, b) => {
-                const order: Record<string, number> = {
-                  CORRIDOR: 0,
-                  ROOM: 1,
-                  WALL: 2,
-                  DOOR: 3,
-                  LANDMARK: 4,
-                  LABEL: 5,
-                };
-                return (order[a.type] ?? 9) - (order[b.type] ?? 9);
-              })
-              .map((feature, idx) => {
-                const pixelPoints = feature.points.map(geometry.presentationToViewPixel);
-                if (pixelPoints.length === 0) return null;
-                const pointsStr = pixelPoints.map((p) => `${p.x},${p.y}`).join(' ');
-                const strokePx = Math.max(
-                  1.2,
-                  (Number(feature.lineWidthM) || 0.04) / geometry.resolution
-                );
-                const fontPx = Math.max(
-                  4.5,
-                  Math.min(11, (Number(feature.fontSizeM) || 0.11) / geometry.resolution)
-                );
-                const featureColor = feature.color || '#334155';
-                const isDark = filterMode === 'otto_dark';
+                {/* Lưới kiến trúc y tế chống chói */}
+                <Rect
+                  x="0"
+                  y="0"
+                  width={viewWidth}
+                  height={viewHeight}
+                  fill="url(#clinicalGridPattern)"
+                />
 
-                if (feature.type === 'ROOM' || feature.type === 'CORRIDOR') {
-                  const centerX =
-                    pixelPoints.reduce((s, p) => s + p.x, 0) / pixelPoints.length;
-                  const centerY =
-                    pixelPoints.reduce((s, p) => s + p.y, 0) / pixelPoints.length;
+                {/* Sơ đồ vector chuẩn kiến trúc bệnh viện từ GET /maps/{mapId}/presentation/published */}
+                {hasPresentation &&
+                  presentationFeatures
+                    .slice()
+                    .sort((a, b) => {
+                      const order: Record<string, number> = {
+                        CORRIDOR: 0,
+                        ROOM: 1,
+                        WALL: 2,
+                        DOOR: 3,
+                        LANDMARK: 4,
+                        LABEL: 5,
+                      };
+                      return (order[a.type] ?? 9) - (order[b.type] ?? 9);
+                    })
+                    .map((feature, idx) => {
+                      const pixelPoints = feature.points.map(geometry.presentationToViewPixel);
+                      if (pixelPoints.length === 0) return null;
+                      const pointsStr = pixelPoints.map((p) => `${p.x},${p.y}`).join(' ');
+                      const strokePx = Math.max(
+                        1.2,
+                        (Number(feature.lineWidthM) || 0.04) / geometry.resolution
+                      );
+                      const fontPx = Math.max(
+                        4.8,
+                        Math.min(11, (Number(feature.fontSizeM) || 0.12) / geometry.resolution)
+                      );
+                      const featureColor = feature.color || '#334155';
 
-                  const matchEp =
-                    feature.type === 'ROOM'
-                      ? visibleEndpoints.find((e) => {
-                          if (feature.endpointId && e.endpointId === feature.endpointId) {
-                            return true;
-                          }
-                          const epCode = (e.endpointCode || '').trim().toLowerCase();
-                          const rCode = (feature.roomCode || '').trim().toLowerCase();
-                          const rLabel = (feature.label || feature.roomName || '')
-                            .trim()
-                            .toLowerCase();
-                          if (rCode && epCode === rCode) return true;
-                          if (rLabel && epCode === rLabel) return true;
-                          if (
-                            rLabel &&
-                            (e.endpointName || '').toLowerCase().includes(rLabel)
-                          ) {
-                            return true;
-                          }
-                          return false;
-                        })
-                      : undefined;
+                      if (feature.type === 'ROOM' || feature.type === 'CORRIDOR') {
+                        const matchEp =
+                          feature.type === 'ROOM'
+                            ? visibleEndpoints.find((e) => {
+                                if (feature.endpointId && e.endpointId === feature.endpointId) {
+                                  return true;
+                                }
+                                const epCode = (e.endpointCode || '').trim().toLowerCase();
+                                const rCode = (feature.roomCode || '').trim().toLowerCase();
+                                const rLabel = (feature.label || feature.roomName || '')
+                                  .trim()
+                                  .toLowerCase();
+                                if (rCode && epCode === rCode) return true;
+                                if (rLabel && epCode === rLabel) return true;
+                                if (
+                                  rLabel &&
+                                  (e.endpointName || '').toLowerCase().includes(rLabel)
+                                ) {
+                                  return true;
+                                }
+                                return false;
+                              })
+                            : undefined;
 
-                  const isSelected = Boolean(
-                    selectedEndpointId &&
-                      ((feature.endpointId && selectedEndpointId === feature.endpointId) ||
-                        (matchEp &&
-                          (selectedEndpointId === matchEp.endpointId ||
-                            selectedEndpointId.toLowerCase() ===
-                              (matchEp.endpointCode || '').toLowerCase())) ||
-                        (feature.roomCode &&
-                          selectedEndpointId.toLowerCase() ===
-                            feature.roomCode.toLowerCase()) ||
-                        (feature.label &&
-                          selectedEndpointId.toLowerCase() ===
-                            feature.label.toLowerCase()))
+                        const displayLabel = formatRoomDisplayLabel(feature);
+                        const roomKeys = [
+                          feature.id,
+                          feature.roomCode,
+                          feature.endpointId,
+                          displayLabel,
+                          feature.roomName,
+                        ]
+                          .filter((k): k is string => Boolean(k && k.trim()))
+                          .map((k) => k.trim().toLowerCase());
+
+                        const selectedKeyNorm = selectedEndpointId
+                          ? selectedEndpointId.trim().toLowerCase()
+                          : null;
+                        const highlightedKeyNorm = highlightedRoomKey
+                          ? highlightedRoomKey.trim().toLowerCase()
+                          : null;
+
+                        const isSelected = Boolean(
+                          (selectedKeyNorm &&
+                            (roomKeys.includes(selectedKeyNorm) ||
+                              (matchEp &&
+                                (matchEp.endpointId?.toLowerCase() === selectedKeyNorm ||
+                                  (matchEp.endpointCode || '').toLowerCase() === selectedKeyNorm)))) ||
+                            (highlightedKeyNorm && roomKeys.includes(highlightedKeyNorm))
+                        );
+
+                        const roomVisual = resolveClinicalRoomStyle({
+                          roomType: feature.roomType,
+                          rawColor: feature.color,
+                          roomCode: feature.roomCode,
+                          isSelected,
+                          isDark,
+                        });
+
+                        const labelBox = computePolygonLabelBox(pixelPoints);
+                        const labelLayout = displayLabel
+                          ? layoutRoomLabelInBox({
+                              label: displayLabel,
+                              boxWidth: labelBox.width,
+                              boxHeight: labelBox.height,
+                              maxFontPx: Math.min(6.4, fontPx * 1.15),
+                            })
+                          : null;
+
+                        const fillColor =
+                          feature.type === 'CORRIDOR'
+                            ? isDark
+                              ? '#1E293B'
+                              : '#FFFFFF'
+                            : isSelected
+                            ? roomVisual.selectedFill
+                            : roomVisual.fill;
+
+                        const strokeColor =
+                          feature.type === 'CORRIDOR'
+                            ? isDark
+                              ? 'rgba(148, 163, 184, 0.25)'
+                              : 'rgba(148, 163, 184, 0.45)'
+                            : isSelected
+                            ? roomVisual.selectedStroke
+                            : roomVisual.stroke;
+
+                        return (
+                          <G
+                            key={feature.id || `pres-room-${idx}`}
+                            onPress={
+                              interactive && matchEp && onSelectEndpoint
+                                ? () => onSelectEndpoint(matchEp)
+                                : undefined
+                            }
+                          >
+                            {pixelPoints.length >= 3 ? (
+                              <>
+                                {isSelected && (
+                                  <Polygon
+                                    points={pointsStr}
+                                    fill="none"
+                                    stroke={isDark ? 'rgba(56, 189, 248, 0.36)' : 'rgba(37, 99, 235, 0.28)'}
+                                    strokeWidth={Math.max(3.8, strokePx * 1.85)}
+                                    strokeLinejoin="round"
+                                  />
+                                )}
+                                <Polygon
+                                  points={pointsStr}
+                                  fill={fillColor}
+                                  stroke={strokeColor}
+                                  strokeWidth={
+                                    isSelected
+                                      ? Math.max(2.1, strokePx * 1.1)
+                                      : Math.max(0.85, strokePx * 0.65)
+                                  }
+                                  strokeLinejoin="round"
+                                />
+                              </>
+                            ) : (
+                              <Polyline
+                                points={pointsStr}
+                                fill="none"
+                                stroke={strokeColor}
+                                strokeWidth={strokePx}
+                                strokeLinecap="round"
+                              />
+                            )}
+                            {feature.type === 'ROOM' && labelLayout ? (
+                              <G pointerEvents="none">
+                                <Rect
+                                  x={labelBox.cx - labelLayout.badgeWidth / 2}
+                                  y={labelBox.cy - labelLayout.badgeHeight / 2}
+                                  width={labelLayout.badgeWidth}
+                                  height={labelLayout.badgeHeight}
+                                  rx={Math.min(labelLayout.badgeHeight * 0.38, labelLayout.fontPx * 1.1)}
+                                  ry={Math.min(labelLayout.badgeHeight * 0.38, labelLayout.fontPx * 1.1)}
+                                  fill={
+                                    isSelected
+                                      ? isDark
+                                        ? '#0284C7'
+                                        : '#1D4ED8'
+                                      : isDark
+                                      ? 'rgba(15, 23, 42, 0.90)'
+                                      : 'rgba(255, 255, 255, 0.95)'
+                                  }
+                                  stroke={
+                                    isSelected
+                                      ? isDark
+                                        ? '#67E8F9'
+                                        : '#BFDBFE'
+                                      : roomVisual.dotColor
+                                  }
+                                  strokeWidth={Math.max(0.55, labelLayout.fontPx * 0.14)}
+                                />
+                                {labelLayout.lines.map((lineText, lineIdx) => {
+                                  const totalLines = labelLayout.lines.length;
+                                  const firstLineOffset =
+                                    -((totalLines - 1) * labelLayout.lineHeightPx) / 2;
+                                  const yPos =
+                                    labelBox.cy +
+                                    firstLineOffset +
+                                    lineIdx * labelLayout.lineHeightPx +
+                                    labelLayout.fontPx * 0.34;
+                                  return (
+                                    <SvgText
+                                      key={`lbl-${lineIdx}`}
+                                      x={labelBox.cx}
+                                      y={yPos}
+                                      textAnchor="middle"
+                                      fontSize={labelLayout.fontPx}
+                                      fontWeight="700"
+                                      fill={
+                                        isSelected
+                                          ? '#FFFFFF'
+                                          : isDark
+                                          ? '#F8FAFC'
+                                          : '#0F172A'
+                                      }
+                                    >
+                                      {lineText}
+                                    </SvgText>
+                                  );
+                                })}
+                              </G>
+                            ) : null}
+                          </G>
+                        );
+                      }
+
+                      if (feature.type === 'WALL' || feature.type === 'DOOR') {
+                        const wallStroke =
+                          feature.type === 'DOOR'
+                            ? isDark
+                              ? '#38BDF8'
+                              : '#0284C7'
+                            : isDark
+                            ? '#CBD5E1'
+                            : featureColor === '#334155'
+                            ? '#1E293B'
+                            : featureColor;
+
+                        return (
+                          <G key={feature.id || `pres-wall-${idx}`}>
+                            {feature.type === 'WALL' && !isDark && (
+                              <Polyline
+                                points={pointsStr}
+                                fill="none"
+                                stroke="rgba(15, 23, 42, 0.11)"
+                                strokeWidth={strokePx * 1.9}
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              />
+                            )}
+                            <Polyline
+                              points={pointsStr}
+                              fill="none"
+                              stroke={wallStroke}
+                              strokeWidth={feature.type === 'DOOR' ? strokePx * 1.25 : strokePx}
+                              strokeDasharray={feature.type === 'DOOR' ? '3,2' : undefined}
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </G>
+                        );
+                      }
+
+                      const pt0 = pixelPoints[0];
+                      if (!pt0) return null;
+                      const pointLabel = feature.label || feature.endpointName || '';
+                      return (
+                        <G key={feature.id || `pres-pt-${idx}`}>
+                          {feature.type === 'LANDMARK' && (
+                            <Circle
+                              cx={pt0.x}
+                              cy={pt0.y}
+                              r={2.8}
+                              fill={isDark ? '#38BDF8' : featureColor}
+                              stroke={isDark ? '#0F172A' : '#FFFFFF'}
+                              strokeWidth={0.8}
+                            />
+                          )}
+                          {pointLabel ? (
+                            <SvgText
+                              x={pt0.x}
+                              y={pt0.y - 4}
+                              fontSize={fontPx}
+                              fontWeight="600"
+                              fill={isDark ? '#E2E8F0' : featureColor}
+                              textAnchor="middle"
+                            >
+                              {pointLabel}
+                            </SvgText>
+                          ) : null}
+                        </G>
+                      );
+                    })}
+
+                {/* 0.8. Điểm mốc bản đồ trên bản đồ ảnh SLAM thô (khi chưa có presentation) */}
+                {!hasPresentation &&
+                  visibleEndpoints.map((ep, idx) => {
+                    const p = geometry.toViewPixel({ x: Number(ep.xM), y: Number(ep.yM) });
+                    const epR = Math.max(2.2, viewWidth / 76);
+                    const isEpSelected = Boolean(
+                      selectedEndpointId &&
+                        (selectedEndpointId === ep.endpointId ||
+                          selectedEndpointId.toLowerCase() === (ep.endpointCode || '').toLowerCase())
+                    );
+                    const epLabel = (ep.endpointName || ep.endpointCode || '').trim();
+                    const epFont = Math.max(3.6, viewWidth / 46);
+                    return (
+                      <G
+                        key={ep.endpointId || ep.endpointCode || `ep-${idx}`}
+                        onPress={
+                          interactive && onSelectEndpoint ? () => onSelectEndpoint(ep) : undefined
+                        }
+                      >
+                        <Circle
+                          cx={p.x}
+                          cy={p.y}
+                          r={isEpSelected ? epR * 1.45 : epR}
+                          fill={isEpSelected ? '#2563EB' : '#0284C7'}
+                          stroke="#FFFFFF"
+                          strokeWidth={Math.max(0.8, viewWidth / 150)}
+                        />
+                        {epLabel ? (
+                          <G pointerEvents="none">
+                            <SvgText
+                              x={p.x}
+                              y={p.y - epR - 2.2}
+                              fontSize={epFont}
+                              fontWeight="700"
+                              fill={isDark ? '#0F172A' : '#FFFFFF'}
+                              stroke={isDark ? '#0F172A' : '#FFFFFF'}
+                              strokeWidth={Math.max(1.6, viewWidth / 100)}
+                              strokeLinejoin="round"
+                              textAnchor="middle"
+                            >
+                              {epLabel}
+                            </SvgText>
+                            <SvgText
+                              x={p.x}
+                              y={p.y - epR - 2.2}
+                              fontSize={epFont}
+                              fontWeight="700"
+                              fill={isDark ? '#F8FAFC' : '#0F172A'}
+                              textAnchor="middle"
+                            >
+                              {epLabel}
+                            </SvgText>
+                          </G>
+                        ) : null}
+                      </G>
+                    );
+                  })}
+
+                {/* 1. Các phân khu Traffic Control (Zones) */}
+                {visibleZones.map(({ zone, points }) => {
+                  const pixelPoints = points.map(geometry.toViewPixel);
+                  const pointsText = pixelPoints.map((point) => `${point.x},${point.y}`).join(' ');
+                  const firstPt = pixelPoints[0];
+                  const zoneEndpoint = visibleEndpoints.find(
+                    (endpoint) => endpoint.zoneId === zone.zoneId
                   );
-
-                  const labelText = feature.label || feature.roomName || '';
-                  const minRoomX = Math.min(...pixelPoints.map((p) => p.x));
-                  const maxRoomX = Math.max(...pixelPoints.map((p) => p.x));
-                  const roomBoxW = Math.max(12, maxRoomX - minRoomX);
-                  const roomFontPx = labelText
-                    ? Math.min(
-                        fontPx,
-                        Math.max(3.6, (roomBoxW * 0.88) / Math.max(3, labelText.length * 0.56))
-                      )
-                    : fontPx;
-                  const fillColor =
-                    feature.type === 'CORRIDOR'
-                      ? isDark
-                        ? 'rgba(148, 163, 184, 0.16)'
-                        : 'rgba(226, 232, 240, 0.55)'
-                      : `${featureColor}${isDark ? '38' : isSelected ? '48' : '26'}`;
+                  const isKeepOut = zone.zoneType === 'KEEP_OUT';
+                  const fillStyle = isKeepOut ? 'url(#ottoHazardStripe)' : 'url(#ottoSpeedPattern)';
+                  const strokeColor = isKeepOut ? '#EF4444' : '#0284C7';
+                  const speedVal = zone.speedLimitMps ?? (zone as any).maxLinearSpeedMps;
+                  const speedSuffix =
+                    zone.zoneType === 'SPEED' && speedVal ? ` (${speedVal} m/s)` : '';
+                  const zoneLabel = `${(zone.zoneName || zone.zoneCode || '').trim()}${speedSuffix}`;
+                  const zoneFontSize = Math.max(3.6, viewWidth / 44);
 
                   return (
                     <G
-                      key={feature.id || `pres-room-${idx}`}
+                      key={zone.zoneId || zone.zoneCode}
                       onPress={
-                        interactive && matchEp && onSelectEndpoint
-                          ? () => onSelectEndpoint(matchEp)
+                        interactive && zoneEndpoint && onSelectEndpoint
+                          ? () => onSelectEndpoint(zoneEndpoint)
                           : undefined
                       }
                     >
-                      {pixelPoints.length >= 3 ? (
-                        <Polygon
-                          points={pointsStr}
-                          fill={fillColor}
-                          stroke={featureColor}
-                          strokeWidth={
-                            isSelected
-                              ? Math.max(2.0, strokePx)
-                              : Math.max(0.9, strokePx * 0.75)
-                          }
-                          strokeLinejoin="round"
-                        />
-                      ) : (
-                        <Polyline
-                          points={pointsStr}
-                          fill="none"
-                          stroke={featureColor}
-                          strokeWidth={strokePx}
-                          strokeLinecap="round"
-                        />
-                      )}
-                      {labelText ? (
+                      <Polygon
+                        points={pointsText}
+                        fill={fillStyle}
+                        stroke={strokeColor}
+                        strokeWidth={Math.max(0.9, viewWidth / 160)}
+                        strokeLinejoin="round"
+                      />
+                      {firstPt && zoneLabel ? (
                         <G pointerEvents="none">
                           <SvgText
-                            x={centerX}
-                            y={centerY + roomFontPx * 0.35}
-                            textAnchor="middle"
-                            fontSize={roomFontPx}
+                            x={firstPt.x + 2}
+                            y={firstPt.y - 2}
+                            fontSize={zoneFontSize}
                             fontWeight="700"
-                            fill="none"
-                            stroke={
-                              isDark
-                                ? 'rgba(15, 23, 42, 0.9)'
-                                : 'rgba(255, 255, 255, 0.92)'
-                            }
-                            strokeWidth={1.6}
+                            fill={isDark ? '#0F172A' : '#FFFFFF'}
+                            stroke={isDark ? '#0F172A' : '#FFFFFF'}
+                            strokeWidth={Math.max(1.6, viewWidth / 110)}
                             strokeLinejoin="round"
                           >
-                            {labelText}
+                            {zoneLabel}
                           </SvgText>
                           <SvgText
-                            x={centerX}
-                            y={centerY + roomFontPx * 0.35}
-                            textAnchor="middle"
-                            fontSize={roomFontPx}
+                            x={firstPt.x + 2}
+                            y={firstPt.y - 2}
+                            fontSize={zoneFontSize}
                             fontWeight="700"
-                            fill={isDark ? '#F8FAFC' : '#0F172A'}
+                            fill={isDark ? '#F8FAFC' : '#1F2430'}
                           >
-                            {labelText}
+                            {zoneLabel}
                           </SvgText>
                         </G>
                       ) : null}
                     </G>
                   );
-                }
+                })}
 
-                if (feature.type === 'WALL' || feature.type === 'DOOR') {
-                  return (
-                    <Polyline
-                      key={feature.id || `pres-wall-${idx}`}
-                      points={pointsStr}
-                      fill="none"
-                      stroke={
-                        isDark && featureColor === '#334155' ? '#CBD5E1' : featureColor
-                      }
-                      strokeWidth={feature.type === 'DOOR' ? strokePx * 1.15 : strokePx}
-                      strokeDasharray={feature.type === 'DOOR' ? '3,2' : undefined}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
+                {/* 2. Đường dẫn Nav2 (Hào quang + Casing trắng + Đường chính #2563EB + Mũi dẫn hướng + Ghim đích) */}
+                {validPlannedPath && (() => {
+                  const isTracking =
+                    guidance?.state === 'TRACKING' &&
+                    guidance.projection &&
+                    typeof guidance.segmentIndex === 'number';
+
+                  // Đoạn sắp đi (upcoming path)
+                  const upcomingPoints: MapPlanPoint[] = isTracking
+                    ? [
+                        { xM: guidance.projection!.xM, yM: guidance.projection!.yM },
+                        ...validPlannedPath.slice(guidance.segmentIndex! + 1),
+                      ]
+                    : validPlannedPath;
+
+                  // Đoạn đã đi qua (completed path)
+                  const completedPoints: MapPlanPoint[] = isTracking
+                    ? [
+                        ...validPlannedPath.slice(0, guidance.segmentIndex! + 1),
+                        { xM: guidance.projection!.xM, yM: guidance.projection!.yM },
+                      ]
+                    : [];
+
+                  const completedPoly =
+                    completedPoints.length >= 2
+                      ? completedPoints
+                          .map((pt) => {
+                            const p = geometry.toViewPixel({ x: Number(pt.xM), y: Number(pt.yM) });
+                            return `${p.x},${p.y}`;
+                          })
+                          .join(' ')
+                      : '';
+
+                  const upcomingPoly = upcomingPoints
+                    .map((pt) => {
+                      const p = geometry.toViewPixel({ x: Number(pt.xM), y: Number(pt.yM) });
+                      return `${p.x},${p.y}`;
+                    })
+                    .join(' ');
+
+                  const lastPt = validPlannedPath[validPlannedPath.length - 1];
+                  const endPixel = lastPt ? geometry.toViewPixel({ x: lastPt.xM, y: lastPt.yM }) : null;
+
+                  const destEndpoint = lastPt
+                    ? visibleEndpoints.find(
+                        (ep) =>
+                          Math.hypot(Number(ep.xM) - lastPt.xM, Number(ep.yM) - lastPt.yM) <= 0.12
+                      )
+                    : undefined;
+                  const destLabel = (
+                    destEndpoint?.endpointName ||
+                    destEndpoint?.endpointCode ||
+                    ''
+                  ).trim();
+                  const destFontSize = Math.max(4.0, viewWidth / 42);
+                  const destPinRadius = Math.max(3.2, viewWidth / 46);
+                  const destBadgePadX = destFontSize * 0.7;
+                  const destBadgeW = Math.max(
+                    destFontSize * 4.5,
+                    destLabel.length * destFontSize * 0.56 + destBadgePadX * 2
                   );
-                }
+                  const destBadgeH = destFontSize * 1.72;
 
-                const pt0 = pixelPoints[0];
-                if (!pt0) return null;
-                const pointLabel = feature.label || feature.endpointName || '';
-                return (
-                  <G key={feature.id || `pres-pt-${idx}`}>
-                    {feature.type === 'LANDMARK' && (
-                      <Circle cx={pt0.x} cy={pt0.y} r={2.5} fill={featureColor} />
-                    )}
-                    {pointLabel ? (
-                      <SvgText
-                        x={pt0.x}
-                        y={pt0.y - 3.5}
-                        fontSize={fontPx}
-                        fontWeight="600"
-                        fill={isDark ? '#E2E8F0' : featureColor}
-                        textAnchor="middle"
-                      >
-                        {pointLabel}
-                      </SvgText>
-                    ) : null}
-                  </G>
-                );
-              })}
+                  // Điểm rẽ tiếp theo (turn indicator badge trên bản đồ)
+                  const turnPixel =
+                    guidance?.state === 'TRACKING' &&
+                    guidance.turn &&
+                    guidance.direction !== 'STRAIGHT'
+                      ? geometry.toViewPixel({ x: guidance.turn.xM, y: guidance.turn.yM })
+                      : null;
+                  const turnBadgeRadius = Math.max(4.8, viewWidth / 30);
 
-          {/* 1. Các phân khu Traffic Control (Zones) chuẩn map-navigation.js */}
-          {visibleZones.map(({ zone, points }) => {
-            const pixelPoints = points.map(geometry.toViewPixel);
-            const pointsText = pixelPoints.map((point) => `${point.x},${point.y}`).join(' ');
-            const firstPt = pixelPoints[0];
-            const zoneEndpoint = visibleEndpoints.find(
-              (endpoint) => endpoint.zoneId === zone.zoneId
-            );
-            const isKeepOut = zone.zoneType === 'KEEP_OUT';
-            const fillStyle =
-              !hasPresentation && filterMode === 'raw'
-                ? isKeepOut
-                  ? 'rgba(210, 30, 30, 0.22)'
-                  : 'rgba(240, 170, 0, 0.23)'
-                : isKeepOut
-                ? 'url(#ottoHazardStripe)'
-                : 'url(#ottoSpeedPattern)';
-            const strokeColor =
-              !hasPresentation && filterMode === 'raw'
-                ? isKeepOut
-                  ? '#C22222'
-                  : '#AA7400'
-                : isKeepOut
-                ? '#EF4444'
-                : '#0284C7';
-            const speedVal = zone.speedLimitMps ?? (zone as any).maxLinearSpeedMps;
-            const speedSuffix =
-              zone.zoneType === 'SPEED' && speedVal
-                ? ` (${speedVal} m/s)`
-                : '';
-            const zoneLabel = `${(zone.zoneName || zone.zoneCode || '').trim()}${speedSuffix}`;
-            const zoneFontSize = Math.max(3.6, viewWidth / 44);
+                  return (
+                    <G>
+                      {/* 2a. Đoạn đường đã đi qua (casing mờ + nét trầm) */}
+                      {completedPoints.length >= 2 && completedPoly && (
+                        <>
+                          <Polyline
+                            points={completedPoly}
+                            fill="none"
+                            stroke={isDark ? '#0F172A' : '#FFFFFF'}
+                            strokeWidth={Math.max(4.0, viewWidth / 34)}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                          <Polyline
+                            points={completedPoly}
+                            fill="none"
+                            stroke={isDark ? '#475569' : '#A8BDD6'}
+                            strokeWidth={Math.max(2.3, viewWidth / 54)}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </>
+                      )}
 
-            return (
-              <G
-                key={zone.zoneId || zone.zoneCode}
-                onPress={
-                  interactive && zoneEndpoint && onSelectEndpoint
-                    ? () => onSelectEndpoint(zoneEndpoint)
-                    : undefined
-                }
-              >
-                <Polygon
-                  points={pointsText}
-                  fill={fillStyle}
-                  stroke={strokeColor}
-                  strokeWidth={Math.max(0.9, viewWidth / 160)}
-                  strokeLinejoin="round"
-                />
-                {firstPt && zoneLabel ? (
-                  <G pointerEvents="none">
-                    <SvgText
-                      x={firstPt.x + 2}
-                      y={firstPt.y - 2}
-                      fontSize={zoneFontSize}
-                      fontWeight="700"
-                      fill="#FFFFFF"
-                      stroke="#FFFFFF"
-                      strokeWidth={Math.max(1.6, viewWidth / 110)}
-                      strokeLinejoin="round"
+                      {/* 2b. Đoạn sắp đi: Hào quang + Viền casing + Nét chính xanh dương + Vạch định hướng */}
+                      <Polyline
+                        points={upcomingPoly}
+                        fill="none"
+                        stroke={isDark ? 'rgba(56, 189, 248, 0.28)' : 'rgba(37, 99, 235, 0.20)'}
+                        strokeWidth={Math.max(6.2, viewWidth / 22)}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                      <Polyline
+                        points={upcomingPoly}
+                        fill="none"
+                        stroke={isDark ? '#0F172A' : '#FFFFFF'}
+                        strokeWidth={Math.max(4.4, viewWidth / 30)}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                      <Polyline
+                        points={upcomingPoly}
+                        fill="none"
+                        stroke={isDark ? '#38BDF8' : '#2563EB'}
+                        strokeWidth={Math.max(2.7, viewWidth / 46)}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                      <Polyline
+                        points={upcomingPoly}
+                        fill="none"
+                        stroke="#DBEAFE"
+                        strokeWidth={Math.max(1.0, viewWidth / 115)}
+                        strokeDasharray={`${Math.max(2.2, viewWidth / 65)},${Math.max(4.2, viewWidth / 36)}`}
+                        strokeLinecap="round"
+                      />
+
+                      {/* 2c. Điểm ghim đích nổi bật (Destination Beacon + Pill Label) */}
+                      {endPixel && (
+                        <G>
+                          <Circle
+                            cx={endPixel.x}
+                            cy={endPixel.y}
+                            r={destPinRadius * 1.9}
+                            fill="rgba(220, 38, 38, 0.20)"
+                          />
+                          <Circle
+                            cx={endPixel.x}
+                            cy={endPixel.y}
+                            r={destPinRadius}
+                            fill="#DC2626"
+                            stroke="#FFFFFF"
+                            strokeWidth={Math.max(1.3, viewWidth / 110)}
+                          />
+                          <Circle
+                            cx={endPixel.x}
+                            cy={endPixel.y}
+                            r={destPinRadius * 0.36}
+                            fill="#FFFFFF"
+                          />
+                          {destLabel ? (
+                            <G pointerEvents="none">
+                              <Rect
+                                x={endPixel.x - destBadgeW / 2}
+                                y={endPixel.y - destPinRadius - destBadgeH - 2.5}
+                                width={destBadgeW}
+                                height={destBadgeH}
+                                rx={destBadgeH / 2}
+                                ry={destBadgeH / 2}
+                                fill="#DC2626"
+                                stroke="#FFFFFF"
+                                strokeWidth={Math.max(0.8, viewWidth / 160)}
+                              />
+                              <SvgText
+                                x={endPixel.x}
+                                y={endPixel.y - destPinRadius - destBadgeH * 0.28 - 2.5}
+                                textAnchor="middle"
+                                fontSize={destFontSize}
+                                fontWeight="800"
+                                fill="#FFFFFF"
+                              >
+                                {destLabel}
+                              </SvgText>
+                            </G>
+                          ) : null}
+                        </G>
+                      )}
+
+                      {/* 2d. Dấu rẽ ở ngã rẽ tiếp theo (Turn Badge) */}
+                      {turnPixel && (
+                        <G>
+                          <Circle
+                            cx={turnPixel.x}
+                            cy={turnPixel.y}
+                            r={turnBadgeRadius * 1.35}
+                            fill="rgba(14, 165, 233, 0.24)"
+                          />
+                          <Circle
+                            cx={turnPixel.x}
+                            cy={turnPixel.y}
+                            r={turnBadgeRadius}
+                            fill="#0369A1"
+                            stroke="#FFFFFF"
+                            strokeWidth={Math.max(1.3, viewWidth / 110)}
+                          />
+                          <SvgText
+                            x={turnPixel.x}
+                            y={turnPixel.y + turnBadgeRadius * 0.38}
+                            fill="#FFFFFF"
+                            fontSize={turnBadgeRadius * 1.25}
+                            fontWeight="900"
+                            textAnchor="middle"
+                          >
+                            {guidanceSymbol(guidance?.direction)}
+                          </SvgText>
+                        </G>
+                      )}
+                    </G>
+                  );
+                })()}
+
+                {/* 3. Vị trí và Hướng của Robot AMR phong cách OTTO Motors */}
+                {markerRobotPose && (() => {
+                  const robotPt = geometry.toViewPixel({
+                    x: markerRobotPose.xM,
+                    y: markerRobotPose.yM,
+                  });
+                  const angleDeg = (geometry.toViewHeadingRad(markerRobotPose.yawRad) * 180) / Math.PI;
+                  const s = Math.max(5.5, viewWidth / 28);
+                  const bodyL = s * 2.15;
+                  const bodyW = s * 1.48;
+                  const cornerR = bodyW * 0.28;
+                  const ledColor = isPoseLive ? '#06B6D4' : '#94A3B8';
+                  const ledBright = isPoseLive ? '#22D3EE' : '#CBD5E1';
+                  const auraFill = isPoseLive ? 'rgba(6, 182, 212, 0.14)' : 'rgba(148, 163, 184, 0.12)';
+                  const auraStroke = isPoseLive
+                    ? 'rgba(6, 182, 212, 0.45)'
+                    : 'rgba(148, 163, 184, 0.28)';
+                  const sideStripH = Math.max(0.8, s * 0.11);
+
+                  return (
+                    <G
+                      pointerEvents="none"
+                      testID="robot-position-marker"
+                      transform={`translate(${robotPt.x}, ${robotPt.y}) rotate(${angleDeg})`}
                     >
-                      {zoneLabel}
-                    </SvgText>
-                    <SvgText
-                      x={firstPt.x + 2}
-                      y={firstPt.y - 2}
-                      fontSize={zoneFontSize}
-                      fontWeight="700"
-                      fill="#1F2430"
-                    >
-                      {zoneLabel}
-                    </SvgText>
-                  </G>
-                ) : null}
-              </G>
-            );
-          })}
+                      {/* Vòng hào quang telemetry xung quanh robot */}
+                      <Circle
+                        cx={0}
+                        cy={0}
+                        r={bodyL * 0.92}
+                        fill={auraFill}
+                        stroke={auraStroke}
+                        strokeWidth={Math.max(0.6, s * 0.08)}
+                      />
+                      {/* Vùng quét cảm biến LiDAR mượt gradient phía trước (+x) */}
+                      <Polygon
+                        points={`${bodyL * 0.42},0 ${bodyL * 1.28},${-bodyW * 0.72} ${bodyL * 1.28},${bodyW * 0.72}`}
+                        fill="url(#robotLidarCone)"
+                      />
+                      {/* Bóng đổ khung xe AMR */}
+                      <Rect
+                        x={-bodyL / 2 + s * 0.06}
+                        y={-bodyW / 2 + s * 0.1}
+                        width={bodyL}
+                        height={bodyW}
+                        rx={cornerR}
+                        ry={cornerR}
+                        fill="rgba(15, 23, 42, 0.24)"
+                      />
+                      {/* Thân xe OTTO trắng bo góc */}
+                      <Rect
+                        x={-bodyL / 2}
+                        y={-bodyW / 2}
+                        width={bodyL}
+                        height={bodyW}
+                        rx={cornerR}
+                        ry={cornerR}
+                        fill="#FFFFFF"
+                        stroke="#0F172A"
+                        strokeWidth={Math.max(0.95, s * 0.12)}
+                      />
+                      {/* Dải LED Cyan mặt trước (mũi xe +x) */}
+                      <Rect
+                        x={bodyL * 0.31}
+                        y={-bodyW * 0.43}
+                        width={bodyL * 0.17}
+                        height={bodyW * 0.86}
+                        rx={cornerR * 0.45}
+                        ry={cornerR * 0.45}
+                        fill={ledColor}
+                      />
+                      <Rect
+                        x={bodyL * 0.36}
+                        y={-bodyW * 0.33}
+                        width={bodyL * 0.09}
+                        height={bodyW * 0.66}
+                        rx={cornerR * 0.3}
+                        ry={cornerR * 0.3}
+                        fill={ledBright}
+                      />
+                      {/* Dải LED sườn xe 2 bên */}
+                      <Rect
+                        x={-bodyL * 0.24}
+                        y={-bodyW * 0.48}
+                        width={bodyL * 0.44}
+                        height={sideStripH}
+                        rx={sideStripH / 2}
+                        fill={ledColor}
+                      />
+                      <Rect
+                        x={-bodyL * 0.24}
+                        y={bodyW * 0.48 - sideStripH}
+                        width={bodyL * 0.44}
+                        height={sideStripH}
+                        rx={sideStripH / 2}
+                        fill={ledColor}
+                      />
+                      {/* Nắp khoang màu tối ở giữa thân */}
+                      <Rect
+                        x={-bodyL * 0.34}
+                        y={-bodyW * 0.32}
+                        width={bodyL * 0.56}
+                        height={bodyW * 0.64}
+                        rx={cornerR * 0.45}
+                        ry={cornerR * 0.45}
+                        fill="#1E293B"
+                        stroke="#334155"
+                        strokeWidth={Math.max(0.5, s * 0.06)}
+                      />
+                      {/* Mũi tên định hướng tiến phía trước trên nắp khoang */}
+                      <Polygon
+                        points={`${bodyL * 0.12},0 ${-bodyL * 0.06},${-bodyW * 0.17} ${-bodyL * 0.01},0 ${-bodyL * 0.06},${bodyW * 0.17}`}
+                        fill={ledBright}
+                      />
+                      {/* Cụm LiDAR đầu xe */}
+                      <Circle
+                        cx={bodyL * 0.22}
+                        cy={0}
+                        r={Math.max(1.0, s * 0.14)}
+                        fill="#0F172A"
+                        stroke={ledBright}
+                        strokeWidth={Math.max(0.55, s * 0.07)}
+                      />
+                      {/* Đèn đuôi phân biệt mặt sau (-x) */}
+                      <Rect
+                        x={-bodyL * 0.46}
+                        y={-bodyW * 0.24}
+                        width={Math.max(0.8, s * 0.09)}
+                        height={bodyW * 0.48}
+                        rx={0.4}
+                        fill="#64748B"
+                      />
+                    </G>
+                  );
+                })()}
+              </Svg>
 
-          {/* 2. Đường dẫn Nav2 (Casing trắng + Đoạn đã đi #A9BFD8 + Đoạn sắp đi #1877ED + Điểm đích Đỏ + Nút rẽ) */}
-          {validPlannedPath && (() => {
-            const isTracking =
-              guidance?.state === 'TRACKING' &&
-              guidance.projection &&
-              typeof guidance.segmentIndex === 'number';
+              {!hasPresentation && isLoadingImage && !naturalSize && !autoAlign && !imageFailed && (
+                <View style={styles.loadingOverlay} pointerEvents="none">
+                  <ActivityIndicator size="small" color="#2563EB" />
+                  <Text style={styles.loadingText}>Đang tải & căn chỉnh bản đồ SLAM...</Text>
+                </View>
+              )}
 
-            // Đoạn sắp đi (upcoming path)
-            const upcomingPoints: MapPlanPoint[] = isTracking
-              ? [
-                  { xM: guidance.projection!.xM, yM: guidance.projection!.yM },
-                  ...validPlannedPath.slice(guidance.segmentIndex! + 1),
-                ]
-              : validPlannedPath;
-
-            // Đoạn đã đi qua (completed path)
-            const completedPoints: MapPlanPoint[] = isTracking
-              ? [
-                  ...validPlannedPath.slice(0, guidance.segmentIndex! + 1),
-                  { xM: guidance.projection!.xM, yM: guidance.projection!.yM },
-                ]
-              : [];
-
-            const fullPoly = validPlannedPath
-              .map((pt) => {
-                const p = geometry.toViewPixel({ x: Number(pt.xM), y: Number(pt.yM) });
-                return `${p.x},${p.y}`;
-              })
-              .join(' ');
-
-            const upcomingPoly = upcomingPoints
-              .map((pt) => {
-                const p = geometry.toViewPixel({ x: Number(pt.xM), y: Number(pt.yM) });
-                return `${p.x},${p.y}`;
-              })
-              .join(' ');
-
-            const lastPt = validPlannedPath[validPlannedPath.length - 1];
-            const endPixel = lastPt ? geometry.toViewPixel({ x: lastPt.xM, y: lastPt.yM }) : null;
-
-            const destEndpoint = lastPt
-              ? visibleEndpoints.find(
-                  (ep) =>
-                    Math.hypot(Number(ep.xM) - lastPt.xM, Number(ep.yM) - lastPt.yM) <= 0.12
-                )
-              : undefined;
-            const destLabel = (
-              destEndpoint?.endpointName ||
-              destEndpoint?.endpointCode ||
-              ''
-            ).trim();
-            const destFontSize = Math.max(3.8, viewWidth / 44);
-            const destPinRadius = Math.max(3.0, viewWidth / 48);
-
-            // Điểm rẽ tiếp theo (turn indicator badge trên bản đồ)
-            const turnPixel =
-              guidance?.state === 'TRACKING' &&
-              guidance.turn &&
-              guidance.direction !== 'STRAIGHT'
-                ? geometry.toViewPixel({ x: guidance.turn.xM, y: guidance.turn.yM })
-                : null;
-            const turnBadgeRadius = Math.max(4.8, viewWidth / 30);
-
-            return (
-              <G>
-                {/* 2a. Viền trắng bao ngoài toàn tuyến và phần đường đã đi qua (#A9BFD8) */}
-                <Polyline
-                  points={fullPoly}
-                  fill="none"
-                  stroke="#FFFFFF"
-                  strokeWidth={Math.max(4.0, viewWidth / 34)}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-                {completedPoints.length >= 2 && (
-                  <Polyline
-                    points={fullPoly}
-                    fill="none"
-                    stroke="#A9BFD8"
-                    strokeWidth={Math.max(2.4, viewWidth / 52)}
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                )}
-
-                {/* 2b. Đoạn sắp đi: Viền trắng + Đường nét chính màu xanh đậm (#1877ED) */}
-                <Polyline
-                  points={upcomingPoly}
-                  fill="none"
-                  stroke="#FFFFFF"
-                  strokeWidth={Math.max(4.2, viewWidth / 32)}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-                <Polyline
-                  points={upcomingPoly}
-                  fill="none"
-                  stroke="#1877ED"
-                  strokeWidth={Math.max(2.6, viewWidth / 48)}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-
-                {/* 2c. Điểm ghim đích nổi bật (Destination Pin: Đỏ #D94B3D viền trắng + nhãn tên điểm đến) */}
-                {endPixel && (
-                  <G>
-                    <Circle
-                      cx={endPixel.x}
-                      cy={endPixel.y}
-                      r={destPinRadius}
-                      fill="#D94B3D"
-                      stroke="#FFFFFF"
-                      strokeWidth={Math.max(1.2, viewWidth / 115)}
-                    />
-                    {destLabel ? (
-                      <G pointerEvents="none">
-                        <SvgText
-                          x={endPixel.x}
-                          y={endPixel.y - destPinRadius - 2.5}
-                          textAnchor="middle"
-                          fontSize={destFontSize}
-                          fontWeight="800"
-                          fill="#FFFFFF"
-                          stroke="#FFFFFF"
-                          strokeWidth={Math.max(1.8, viewWidth / 90)}
-                          strokeLinejoin="round"
-                        >
-                          {destLabel}
-                        </SvgText>
-                        <SvgText
-                          x={endPixel.x}
-                          y={endPixel.y - destPinRadius - 2.5}
-                          textAnchor="middle"
-                          fontSize={destFontSize}
-                          fontWeight="800"
-                          fill="#172C43"
-                        >
-                          {destLabel}
-                        </SvgText>
-                      </G>
-                    ) : null}
-                  </G>
-                )}
-
-                {/* 2d. Dấu rẽ ở ngã rẽ tiếp theo (Turn Badge #075DC4) */}
-                {turnPixel && (
-                  <G>
-                    <Circle
-                      cx={turnPixel.x}
-                      cy={turnPixel.y}
-                      r={turnBadgeRadius}
-                      fill="#075DC4"
-                      stroke="#FFFFFF"
-                      strokeWidth={Math.max(1.3, viewWidth / 110)}
-                    />
-                    <SvgText
-                      x={turnPixel.x}
-                      y={turnPixel.y + turnBadgeRadius * 0.38}
-                      fill="#FFFFFF"
-                      fontSize={turnBadgeRadius * 1.25}
-                      fontWeight="900"
-                      textAnchor="middle"
-                    >
-                      {guidanceSymbol(guidance?.direction)}
-                    </SvgText>
-                  </G>
-                )}
-              </G>
-            );
-          })()}
-
-          {/* 3. Vị trí và Hướng của Robot AMR phong cách OTTO Motors (thân trắng, nắp khoang tối, dải LED cyan định hướng) */}
-          {validRobotPose && (() => {
-            const robotPt = geometry.toViewPixel({
-              x: validRobotPose.xM,
-              y: validRobotPose.yM,
-            });
-            const angleDeg = (geometry.toViewHeadingRad(validRobotPose.yawRad) * 180) / Math.PI;
-            const s = Math.max(5.5, viewWidth / 28);
-            const bodyL = s * 2.15;
-            const bodyW = s * 1.48;
-            const cornerR = bodyW * 0.28;
-            const ledColor = isPoseLive ? '#06B6D4' : '#94A3B8';
-            const ledBright = isPoseLive ? '#22D3EE' : '#CBD5E1';
-            const auraFill = isPoseLive ? 'rgba(6, 182, 212, 0.14)' : 'rgba(148, 163, 184, 0.12)';
-            const auraStroke = isPoseLive
-              ? 'rgba(6, 182, 212, 0.42)'
-              : 'rgba(148, 163, 184, 0.28)';
-            const wedgeFill = isPoseLive
-              ? 'rgba(34, 211, 238, 0.24)'
-              : 'rgba(148, 163, 184, 0.14)';
-            const sideStripH = Math.max(0.8, s * 0.11);
-
-            return (
-              <G
-                pointerEvents="none"
-                testID="robot-position-marker"
-                transform={`translate(${robotPt.x}, ${robotPt.y}) rotate(${angleDeg})`}
-              >
-                {/* Vòng hào quang telemetry xung quanh robot */}
-                <Circle
-                  cx={0}
-                  cy={0}
-                  r={bodyL * 0.85}
-                  fill={auraFill}
-                  stroke={auraStroke}
-                  strokeWidth={Math.max(0.6, s * 0.08)}
-                />
-                {/* Vùng quét cảm biến LiDAR phía trước (+x) */}
-                <Polygon
-                  points={`${bodyL * 0.42},0 ${bodyL * 1.18},${-bodyW * 0.68} ${bodyL * 1.18},${bodyW * 0.68}`}
-                  fill={wedgeFill}
-                />
-                {/* Bóng đổ khung xe AMR */}
-                <Rect
-                  x={-bodyL / 2 + s * 0.06}
-                  y={-bodyW / 2 + s * 0.1}
-                  width={bodyL}
-                  height={bodyW}
-                  rx={cornerR}
-                  ry={cornerR}
-                  fill="rgba(15, 23, 42, 0.22)"
-                />
-                {/* Thân xe OTTO trắng bo góc */}
-                <Rect
-                  x={-bodyL / 2}
-                  y={-bodyW / 2}
-                  width={bodyL}
-                  height={bodyW}
-                  rx={cornerR}
-                  ry={cornerR}
-                  fill="#FFFFFF"
-                  stroke="#0F172A"
-                  strokeWidth={Math.max(0.95, s * 0.12)}
-                />
-                {/* Dải LED Cyan mặt trước (mũi xe +x) */}
-                <Rect
-                  x={bodyL * 0.31}
-                  y={-bodyW * 0.43}
-                  width={bodyL * 0.17}
-                  height={bodyW * 0.86}
-                  rx={cornerR * 0.45}
-                  ry={cornerR * 0.45}
-                  fill={ledColor}
-                />
-                <Rect
-                  x={bodyL * 0.36}
-                  y={-bodyW * 0.33}
-                  width={bodyL * 0.09}
-                  height={bodyW * 0.66}
-                  rx={cornerR * 0.3}
-                  ry={cornerR * 0.3}
-                  fill={ledBright}
-                />
-                {/* Dải LED sườn xe 2 bên */}
-                <Rect
-                  x={-bodyL * 0.24}
-                  y={-bodyW * 0.48}
-                  width={bodyL * 0.44}
-                  height={sideStripH}
-                  rx={sideStripH / 2}
-                  fill={ledColor}
-                />
-                <Rect
-                  x={-bodyL * 0.24}
-                  y={bodyW * 0.48 - sideStripH}
-                  width={bodyL * 0.44}
-                  height={sideStripH}
-                  rx={sideStripH / 2}
-                  fill={ledColor}
-                />
-                {/* Nắp khoang màu tối ở giữa thân */}
-                <Rect
-                  x={-bodyL * 0.34}
-                  y={-bodyW * 0.32}
-                  width={bodyL * 0.56}
-                  height={bodyW * 0.64}
-                  rx={cornerR * 0.45}
-                  ry={cornerR * 0.45}
-                  fill="#1E293B"
-                  stroke="#334155"
-                  strokeWidth={Math.max(0.5, s * 0.06)}
-                />
-                {/* Mũi tên định hướng tiến phía trước trên nắp khoang */}
-                <Polygon
-                  points={`${bodyL * 0.12},0 ${-bodyL * 0.06},${-bodyW * 0.17} ${-bodyL * 0.01},0 ${-bodyL * 0.06},${bodyW * 0.17}`}
-                  fill={ledBright}
-                />
-                {/* Cụm LiDAR đầu xe */}
-                <Circle
-                  cx={bodyL * 0.22}
-                  cy={0}
-                  r={Math.max(1.0, s * 0.14)}
-                  fill="#0F172A"
-                  stroke={ledBright}
-                  strokeWidth={Math.max(0.55, s * 0.07)}
-                />
-                {/* Đèn đuôi phân biệt mặt sau (-x) */}
-                <Rect
-                  x={-bodyL * 0.46}
-                  y={-bodyW * 0.24}
-                  width={Math.max(0.8, s * 0.09)}
-                  height={bodyW * 0.48}
-                  rx={0.4}
-                  fill="#64748B"
-                />
-              </G>
-            );
-          })()}
-        </Svg>
-
-        {!hasPresentation && isLoadingImage && !naturalSize && !autoAlign && !imageFailed && (
-          <View style={styles.loadingOverlay} pointerEvents="none">
-            <ActivityIndicator size="small" color="#2563EB" />
-            <Text style={styles.loadingText}>Đang tải & căn chỉnh bản đồ SLAM...</Text>
-          </View>
-        )}
-
-        {!hasPresentation && imageFailed && (
-          <View style={styles.warningBadge} pointerEvents="none">
-            <Text style={styles.warningText}>
-              Đang hiển thị bản đồ từ dữ liệu tọa độ SLAM
-            </Text>
-          </View>
-        )}
+              {!hasPresentation && imageFailed && (
+                <View style={styles.warningBadge} pointerEvents="none">
+                  <Text style={styles.warningText}>
+                    Đang hiển thị bản đồ từ dữ liệu tọa độ SLAM
+                  </Text>
+                </View>
+              )}
             </View>
           )}
         </View>
       </View>
 
-      {/* Thanh chú thích chuẩn giao diện bản đồ chỉ đường */}
-      <View style={styles.legendBar}>
+      {/* Thanh chú thích chuẩn bản đồ chỉ đường y tế */}
+      <View
+        style={[
+          styles.legendBar,
+          {
+            backgroundColor: isDark ? '#0B1220' : '#FFFFFF',
+            borderTopColor: isDark ? '#1E293B' : '#E2E8F0',
+          },
+        ]}
+      >
         <View style={styles.legendRow}>
-          <View style={styles.legendItem}>
-            <View style={[styles.legendDot, { backgroundColor: '#06B6D4' }]} />
-            <Text style={styles.legendLabel}>Robot AMR</Text>
+          <View style={styles.legendLeftGroup}>
+            <View style={styles.legendItem}>
+              <View style={[styles.legendDot, { backgroundColor: '#06B6D4' }]} />
+              <Text style={[styles.legendLabel, { color: hudSubTextColor }]}>Robot AMR</Text>
+            </View>
+            <View style={styles.legendItem}>
+              <View style={[styles.legendDot, { backgroundColor: '#DC2626' }]} />
+              <Text style={[styles.legendLabel, { color: hudSubTextColor }]}>Điểm đến</Text>
+            </View>
+            <View style={styles.legendItem}>
+              <View style={[styles.legendDot, { backgroundColor: isDark ? '#38BDF8' : '#2563EB' }]} />
+              <Text style={[styles.legendLabel, { color: hudSubTextColor }]}>Đường chỉ đường</Text>
+            </View>
+            {visibleZones.length > 0 && (
+              <View style={styles.legendItem}>
+                <View style={[styles.legendDot, { backgroundColor: '#EF4444' }]} />
+                <Text style={[styles.legendLabel, { color: hudSubTextColor }]}>Vùng hạn chế</Text>
+              </View>
+            )}
           </View>
-          <View style={styles.legendItem}>
-            <View style={[styles.legendDot, { backgroundColor: '#D94B3D' }]} />
-            <Text style={styles.legendLabel}>Điểm đến</Text>
-          </View>
-          <View style={styles.legendItem}>
-            <View style={[styles.legendDot, { backgroundColor: '#1877ED' }]} />
-            <Text style={styles.legendLabel}>Đường chỉ đường</Text>
-          </View>
+
+          {markerRobotPose && (
+            <Text style={[styles.legendCoordsText, { color: hudSubTextColor }]}>
+              X {markerRobotPose.xM.toFixed(2)}m · Y {markerRobotPose.yM.toFixed(2)}m
+            </Text>
+          )}
         </View>
       </View>
     </View>
@@ -1583,17 +2094,23 @@ const styles = StyleSheet.create({
   },
   legendBar: {
     backgroundColor: '#FFFFFF',
-    paddingHorizontal: 10,
-    paddingVertical: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
     borderTopWidth: 1,
-    borderTopColor: '#E4E4E7',
+    borderTopColor: '#E2E8F0',
   },
   legendRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 6,
+    gap: 8,
+  },
+  legendLeftGroup: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 12,
   },
   legendItem: {
     flexDirection: 'row',
@@ -1601,13 +2118,104 @@ const styles = StyleSheet.create({
     gap: 5,
   },
   legendDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  legendLabel: {
+    color: '#475569',
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  legendCoordsText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  mapTopBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderBottomWidth: 1,
+  },
+  mapTopLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  hudFloorName: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    flexShrink: 1,
+  },
+  hudDivider: {
+    width: 1,
+    height: 12,
+    backgroundColor: 'rgba(148, 163, 184, 0.45)',
+  },
+  hudLiveDot: {
     width: 7,
     height: 7,
     borderRadius: 3.5,
   },
-  legendLabel: {
-    color: '#606068',
-    fontSize: 10.5,
+  hudStatusText: {
+    fontSize: 11,
     fontWeight: '600',
+  },
+  hudRightCluster: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  topScalePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  topScaleText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  hudThemeButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  hudThemeLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  hudCompassPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  hudCompassText: {
+    fontSize: 10.5,
+    fontWeight: '800',
+  },
+  scaleBracket: {
+    height: 4,
+    borderLeftWidth: 1.5,
+    borderRightWidth: 1.5,
+    borderBottomWidth: 1.5,
   },
 });

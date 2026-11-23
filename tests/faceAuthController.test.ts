@@ -358,23 +358,33 @@ describe('cameraPreviewState', () => {
     expect(state.dataUri).toContain(SAMPLE_JPEG);
     expect(getCameraFeedLabel(state.feedStatus, false)).toBe('Camera trực tiếp');
 
-    // HTTP 204 must NEVER leave the old frame carrying the live badge
+    // HTTP 204 before first frame stays connecting; mid-stream 204 clears old frame and moves to stale
     state = applyCameraPreviewResponse(
       state,
       { status: 204, dataUri: null, capturedAt: null, revision: null },
       t0 + 650,
       SESSION_KEY_1,
     );
-    expect(state.feedStatus).toBe('connecting');
+    expect(state.feedStatus).toBe('stale');
+    expect(state.hadLiveFrame).toBe(true);
     expect(state.dataUri).toBeNull();
-    expect(getCameraFeedLabel(state.feedStatus, false)).toBe('Đang kết nối camera robot');
+    expect(getCameraFeedLabel(state.feedStatus, false)).toBe('Mất hình hoặc ảnh bị đứng');
+
+    const freshConnecting = applyCameraPreviewResponse(
+      createInitialCameraPreviewState(SESSION_KEY_2),
+      { status: 204, dataUri: null, capturedAt: null, revision: null },
+      t0 + 700,
+      SESSION_KEY_2,
+    );
+    expect(freshConnecting.feedStatus).toBe('connecting');
+    expect(getCameraFeedLabel(freshConnecting.feedStatus, false)).toBe('Đang kết nối camera robot');
   });
 
   it('distinguishes HTTP 404 from network loss and detects stale / frozen / regressive frames', () => {
     const t0 = Date.parse('2026-11-19T10:00:10.000Z');
     let state = createInitialCameraPreviewState(SESSION_KEY_1);
 
-    // 404 unsupported preview -> connecting state with errorMessage, NOT network_error
+    // 404 unsupported preview -> unavailable_endpoint with explicit label, NOT infinite connecting
     state = applyCameraPreviewResponse(
       state,
       { status: 404, dataUri: null, capturedAt: null, revision: null, errorMessage: 'HTTP 404' },
@@ -382,7 +392,7 @@ describe('cameraPreviewState', () => {
       SESSION_KEY_1,
     );
     expect(state.feedStatus).toBe('unavailable_endpoint');
-    expect(getCameraFeedLabel(state.feedStatus, false)).toBe('Đang kết nối camera robot');
+    expect(getCameraFeedLabel(state.feedStatus, false)).toBe('Chưa có luồng camera từ robot');
 
     // status 0 network loss
     state = applyCameraPreviewResponse(
@@ -392,7 +402,7 @@ describe('cameraPreviewState', () => {
       SESSION_KEY_1,
     );
     expect(state.feedStatus).toBe('network_error');
-    expect(getCameraFeedLabel(state.feedStatus, false)).toBe('Mất kết nối mạng');
+    expect(getCameraFeedLabel(state.feedStatus, false)).toBe('Mất kết nối camera');
 
     // Too old capturedAt -> stale
     state = applyCameraPreviewResponse(
@@ -1086,6 +1096,42 @@ describe('FaceAuthController', () => {
     await flushMicrotasks();
 
     expect(controller.getState().sessionId).toBeNull();
+    expect(controller.getState().phase).toBe('waiting_window');
+    controller.dispose();
+  });
+
+  it('keeps camera WebView mounted (isOffline = false) when /face-auth briefly fails while job step status succeeds', async () => {
+    const controller = new FaceAuthController({
+      context: {
+        jobId: JOB_ID,
+        authJobStepId: RECEIVER_STEP_ID,
+        sessionId: RECEIVER_SESSION_ID,
+        robotId: ROBOT_ID,
+        purpose: 'DELIVERY_RECEIVER',
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+      deps: {
+        getFaceWindow: vi.fn(async () => {
+          throw new Error('Temporary /face-auth timeout');
+        }),
+        checkJobStepStatus: vi.fn<() => Promise<JobQrStepStatusResult | null>>(async () => ({
+          jobId: JOB_ID,
+          robotId: ROBOT_ID,
+          jobStatus: 'RUNNING',
+          stepStatus: 'RUNNING',
+          verified: false,
+          selectedJobStepId: RECEIVER_STEP_ID,
+          authJobStepId: RECEIVER_STEP_ID,
+          authMethod: 'FACE_VERIFICATION',
+          purpose: 'DELIVERY_RECEIVER',
+        })),
+      },
+    });
+
+    controller.start();
+    await flushMicrotasks();
+
+    expect(controller.getState().isOffline).toBe(false);
     expect(controller.getState().phase).toBe('waiting_window');
     controller.dispose();
   });

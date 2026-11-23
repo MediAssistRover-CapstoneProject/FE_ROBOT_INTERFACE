@@ -37,13 +37,18 @@ export interface SosCallSnapshot {
   incidentState: MedicalIncidentState;
   callState: MediaCallState;
   incidentId: string | null;
+  alertId: string | null;
+  incidentMapId: string | null;
   robotId: string | null;
   mediaSessionId: string | null;
   sosRoutingStatus: SosRoutingStatus | null;
+  sosResponderAccountId: string | null;
   errorMessage: string | null;
   unansweredNotice: string | null;
   isRingingSession: boolean;
   isRetrying: boolean;
+  ringDeadlineAtMs: number | null;
+  autoReturnAtMs: number | null;
   operationKey: string;
   apiLogs: SosApiLogSnapshot;
 }
@@ -75,6 +80,8 @@ export interface SosCallControllerOptions {
   ringTimeoutMs?: number;
   pollIntervalMs?: number;
   returnDelayMs?: number;
+  endedReturnDelayMs?: number;
+  finalCheckTimeoutMs?: number;
   onStateChange?: (snapshot: SosCallSnapshot) => void;
   onNavigateBackToMap?: () => void;
 }
@@ -85,7 +92,10 @@ export const SOS_RING_TIMEOUT_SEC = 60;
 export const SOS_RING_TIMEOUT_MS = SOS_RING_TIMEOUT_SEC * 1000;
 export const SOS_POLL_INTERVAL_MS = 2500;
 export const SOS_TIMEOUT_RETURN_DELAY_MS = 2200;
+export const SOS_ENDED_RETURN_DELAY_MS = 3000;
+export const SOS_FINAL_CHECK_TIMEOUT_MS = 2500;
 export const SOS_RING_NULL_GRACE_MS = 5000;
+export const SOS_SSE_RECONNECT_DELAY_MS = 1500;
 export const SOS_UNANSWERED_NOTICE = 'Chưa có nhân viên bắt máy. Yêu cầu SOS đã được gửi';
 
 const TERMINAL_INCIDENT_STATES = new Set<string>(['RESOLVED', 'CLOSED', 'FALSE_ALARM']);
@@ -153,6 +163,8 @@ export function createSosCallController(options: SosCallControllerOptions) {
     ringTimeoutMs = SOS_RING_TIMEOUT_MS,
     pollIntervalMs = SOS_POLL_INTERVAL_MS,
     returnDelayMs = SOS_TIMEOUT_RETURN_DELAY_MS,
+    endedReturnDelayMs = SOS_ENDED_RETURN_DELAY_MS,
+    finalCheckTimeoutMs = SOS_FINAL_CHECK_TIMEOUT_MS,
     onStateChange,
     onNavigateBackToMap,
   } = options;
@@ -170,13 +182,18 @@ export function createSosCallController(options: SosCallControllerOptions) {
     incidentState: 'INITIALIZING',
     callState: 'WAITING_STAFF',
     incidentId: null,
+    alertId: null,
+    incidentMapId: null,
     robotId: normalizeUuid(deps.getRobotId?.()),
     mediaSessionId: null,
     sosRoutingStatus: null,
+    sosResponderAccountId: null,
     errorMessage: null,
     unansweredNotice: null,
     isRingingSession: false,
     isRetrying: false,
+    ringDeadlineAtMs: null,
+    autoReturnAtMs: null,
     operationKey,
     apiLogs: {
       lastCall: 'POST /api/v1/pi/incidents/sos',
@@ -194,11 +211,13 @@ export function createSosCallController(options: SosCallControllerOptions) {
   let timedOut = false;
   let isFinalizingTimeout = false;
   let observedRingingSessionId: string | null = null;
+  let ringTimerAlignedToCreatedAt = false;
   let trackingStartedAtMs = 0;
 
   let ringTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let autoReturnTimer: ReturnType<typeof setTimeout> | null = null;
+  let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let sseUnsubscribe: (() => void) | null = null;
 
   const isStale = (capturedGen: number) => disposed || capturedGen !== generationId;
@@ -229,6 +248,8 @@ export function createSosCallController(options: SosCallControllerOptions) {
   const stopPollingAndStreams = () => {
     clearTimer(pollTimer);
     pollTimer = null;
+    clearTimer(sseReconnectTimer);
+    sseReconnectTimer = null;
     if (sseUnsubscribe) {
       const unsubscribe = sseUnsubscribe;
       sseUnsubscribe = null;
@@ -243,6 +264,35 @@ export function createSosCallController(options: SosCallControllerOptions) {
     autoReturnTimer = null;
   };
 
+  const scheduleAutoReturn = (
+    capturedGen: number,
+    delayMs: number,
+    allowAfterAnswered: boolean,
+  ) => {
+    clearTimer(autoReturnTimer);
+    const safeDelayMs = Math.max(0, delayMs);
+    patchState({ autoReturnAtMs: Date.now() + safeDelayMs });
+    autoReturnTimer = setTimeout(() => {
+      autoReturnTimer = null;
+      if (isStale(capturedGen)) return;
+      if (!allowAfterAnswered && staffAnswered) return;
+      onNavigateBackToMap?.();
+    }, safeDelayMs);
+  };
+
+  const rescheduleRingTimer = (capturedGen: number, remainingMs: number) => {
+    if (isStale(capturedGen) || staffAnswered || timedOut || isTerminalIncident()) {
+      return;
+    }
+    const clampedMs = Math.max(1000, Math.min(ringTimeoutMs, remainingMs));
+    stopRingTimer();
+    patchState({ ringDeadlineAtMs: Date.now() + clampedMs });
+    ringTimeoutTimer = setTimeout(() => {
+      ringTimeoutTimer = null;
+      void finalizeRingTimeout(capturedGen);
+    }, clampedMs);
+  };
+
   const enterRingTimedOutState = (capturedGen: number) => {
     if (isStale(capturedGen) || staffAnswered || timedOut || isTerminalIncident()) {
       return;
@@ -255,14 +305,11 @@ export function createSosCallController(options: SosCallControllerOptions) {
     patchState({
       callState: 'RING_TIMED_OUT',
       isRingingSession: false,
+      ringDeadlineAtMs: null,
       unansweredNotice: SOS_UNANSWERED_NOTICE,
     });
 
-    autoReturnTimer = setTimeout(() => {
-      autoReturnTimer = null;
-      if (isStale(capturedGen) || staffAnswered) return;
-      onNavigateBackToMap?.();
-    }, returnDelayMs);
+    scheduleAutoReturn(capturedGen, returnDelayMs, false);
   };
 
   const applyMediaEvent = (
@@ -307,6 +354,8 @@ export function createSosCallController(options: SosCallControllerOptions) {
         callState: nextCallState,
         isRingingSession: false,
         unansweredNotice: null,
+        ringDeadlineAtMs: null,
+        autoReturnAtMs: null,
       });
       return;
     }
@@ -320,6 +369,21 @@ export function createSosCallController(options: SosCallControllerOptions) {
     if (upperState === 'RINGING') {
       if (!staffAnswered) {
         observedRingingSessionId = session.sessionId;
+        if (!ringTimerAlignedToCreatedAt && typeof session.createdAt === 'string') {
+          const createdMs = Date.parse(session.createdAt);
+          const nowMs = Date.now();
+          if (
+            Number.isFinite(createdMs) &&
+            createdMs <= nowMs &&
+            createdMs >= trackingStartedAtMs - ringTimeoutMs
+          ) {
+            ringTimerAlignedToCreatedAt = true;
+            const serverDeadline = createdMs + ringTimeoutMs;
+            if (state.ringDeadlineAtMs === null || serverDeadline < state.ringDeadlineAtMs) {
+              rescheduleRingTimer(capturedGen, serverDeadline - nowMs);
+            }
+          }
+        }
         patchState({
           mediaSessionId: session.sessionId,
           callState: 'WAITING_STAFF',
@@ -335,17 +399,21 @@ export function createSosCallController(options: SosCallControllerOptions) {
         mediaSessionId: session.sessionId,
         callState: 'MEDIA_ERROR',
         isRingingSession: false,
+        ringDeadlineAtMs: null,
       });
       return;
     }
 
     if (upperState === 'ENDED' || upperState === 'EXPIRED') {
       stopRingTimer();
+      stopPollingAndStreams();
       patchState({
         mediaSessionId: session.sessionId,
         callState: 'ENDED',
         isRingingSession: false,
+        ringDeadlineAtMs: null,
       });
+      scheduleAutoReturn(capturedGen, endedReturnDelayMs, true);
     }
   };
 
@@ -372,12 +440,17 @@ export function createSosCallController(options: SosCallControllerOptions) {
 
     const terminal = TERMINAL_INCIDENT_STATES.has(nextIncidentState);
     if (terminal) {
-      stopAllAsyncWork();
+      stopRingTimer();
+      stopPollingAndStreams();
       patchState({
         incidentState: nextIncidentState,
         callState: 'ENDED',
         isRingingSession: false,
+        ringDeadlineAtMs: null,
       });
+      if (state.autoReturnAtMs === null) {
+        scheduleAutoReturn(capturedGen, endedReturnDelayMs, true);
+      }
       return true;
     }
 
@@ -398,8 +471,17 @@ export function createSosCallController(options: SosCallControllerOptions) {
       return;
     }
     isFinalizingTimeout = true;
+    let raceTimer: ReturnType<typeof setTimeout> | null = null;
     try {
-      const latestMedia = await deps.getDeviceMediaSession().catch(() => null);
+      const latestMedia = await Promise.race([
+        deps.getDeviceMediaSession().catch(() => null),
+        new Promise<null>((resolve) => {
+          raceTimer = setTimeout(() => {
+            raceTimer = null;
+            resolve(null);
+          }, Math.max(50, finalCheckTimeoutMs));
+        }),
+      ]);
       if (isStale(capturedGen) || staffAnswered || timedOut || isTerminalIncident()) {
         return;
       }
@@ -409,6 +491,8 @@ export function createSosCallController(options: SosCallControllerOptions) {
       }
       enterRingTimedOutState(capturedGen);
     } finally {
+      clearTimer(raceTimer);
+      raceTimer = null;
       isFinalizingTimeout = false;
     }
   };
@@ -477,30 +561,59 @@ export function createSosCallController(options: SosCallControllerOptions) {
     }, pollIntervalMs);
   };
 
+  const openMediaSseSubscription = (capturedGen: number) => {
+    if (!deps.subscribeMediaEvents || isStale(capturedGen) || timedOut || isTerminalIncident()) {
+      return;
+    }
+    if (sseUnsubscribe) {
+      const prevUnsub = sseUnsubscribe;
+      sseUnsubscribe = null;
+      prevUnsub();
+    }
+    sseUnsubscribe = deps.subscribeMediaEvents(
+      (evt) => {
+        applyMediaEvent(evt, capturedGen);
+      },
+      () => {
+        // Polling remains active as the resilient fallback; also reconnect SSE if call is still active
+        if (sseUnsubscribe) {
+          const prevUnsub = sseUnsubscribe;
+          sseUnsubscribe = null;
+          prevUnsub();
+        }
+        if (
+          !isStale(capturedGen) &&
+          !timedOut &&
+          !isTerminalIncident() &&
+          state.callState !== 'ENDED' &&
+          sseReconnectTimer === null
+        ) {
+          sseReconnectTimer = setTimeout(() => {
+            sseReconnectTimer = null;
+            openMediaSseSubscription(capturedGen);
+          }, SOS_SSE_RECONNECT_DELAY_MS);
+        }
+      },
+    );
+  };
+
   const beginCallTracking = (capturedGen: number) => {
     if (isStale(capturedGen) || !state.incidentId) return;
     trackingStartedAtMs = Date.now();
+    ringTimerAlignedToCreatedAt = false;
 
     stopAllAsyncWork();
 
     if (!staffAnswered && !timedOut && !isTerminalIncident()) {
+      const deadlineAt = Date.now() + ringTimeoutMs;
+      patchState({ ringDeadlineAtMs: deadlineAt, autoReturnAtMs: null });
       ringTimeoutTimer = setTimeout(() => {
         ringTimeoutTimer = null;
         void finalizeRingTimeout(capturedGen);
       }, ringTimeoutMs);
     }
 
-    if (deps.subscribeMediaEvents) {
-      sseUnsubscribe = deps.subscribeMediaEvents(
-        (evt) => {
-          applyMediaEvent(evt, capturedGen);
-        },
-        () => {
-          // Polling remains active as the resilient fallback when SSE disconnects
-        },
-      );
-    }
-
+    openMediaSseSubscription(capturedGen);
     scheduleNextPoll(capturedGen);
   };
 
@@ -533,8 +646,11 @@ export function createSosCallController(options: SosCallControllerOptions) {
 
       patchState({
         incidentId: assignedId,
+        alertId: res?.alertId ?? null,
+        incidentMapId: res?.incident?.mapId ?? null,
         robotId: resolvedRobotId,
         sosRoutingStatus: res?.incident?.sosRoutingStatus ?? null,
+        sosResponderAccountId: res?.incident?.sosResponderAccountId ?? null,
         incidentState: 'SENT_WAITING',
         callState: 'WAITING_STAFF',
         errorMessage: null,

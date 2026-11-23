@@ -2,22 +2,18 @@ import React, { useEffect, useRef, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { AppText } from './ui';
-import { robotApiService } from '../services/api';
+import { apiClient, robotApiService } from '../services/api';
 import { robotMapService } from '../services/api/robotMapService';
 import { getServerNowMs } from '../services/api/serverClock';
 import { RobotAuthCameraView } from './RobotAuthCameraView';
-import {
-  CameraPreviewState,
-  applyCameraPreviewResponse,
-  createInitialCameraPreviewState,
-  evaluateCameraPreviewFreshness,
-} from '../features/logistics/cameraPreviewState';
+import { useDeliveryLiveCamera } from '../features/logistics/useDeliveryLiveCamera';
 import { playSuccessTing } from '../utils/playSuccessTing';
 import { colors, radii, spacing } from '../theme';
 
 interface QrStaffCameraOverlayProps {
   jobId: string;
   authJobStepId: string | null;
+  robotId?: string | null;
   stepCode?: string | null;
   purpose?: 'DELIVERY_SENDER' | 'DELIVERY_RECEIVER';
   expiresAt?: string | null;
@@ -26,13 +22,13 @@ interface QrStaffCameraOverlayProps {
   onDismiss: (stepId: string | null) => void;
 }
 
-const CAMERA_POLL_MS = 600;
 const VERIFY_POLL_MS = 900;
 const SUCCESS_DISPLAY_MS = 1_800;
 
 export function QrStaffCameraOverlay({
   jobId,
   authJobStepId,
+  robotId,
   stepCode,
   purpose,
   expiresAt,
@@ -41,11 +37,32 @@ export function QrStaffCameraOverlay({
   onDismiss,
 }: QrStaffCameraOverlayProps) {
   const [phase, setPhase] = useState<'scanning' | 'success'>('scanning');
-  const previewSessionKey = ['QR', jobId, authJobStepId ?? '', purpose ?? '', expiresAt ?? ''].join(':');
-  const [previewState, setPreviewState] = useState<CameraPreviewState>(() =>
-    createInitialCameraPreviewState(previewSessionKey),
-  );
+  const [effectiveExpiresAt, setEffectiveExpiresAt] = useState<string | null>(expiresAt ?? null);
   const [remainingSec, setRemainingSec] = useState<number | null>(null);
+  const [resolvedJobRobotId, setResolvedJobRobotId] = useState<string | null>(robotId ?? null);
+  const previewSessionKey = [
+    'QR',
+    jobId.trim().toLowerCase(),
+    (authJobStepId ?? '').trim().toLowerCase(),
+    purpose ?? '',
+  ].join(':');
+
+  useEffect(() => {
+    setResolvedJobRobotId(robotId ?? null);
+  }, [authJobStepId, jobId, robotId]);
+
+  useEffect(() => {
+    if (robotId || !active || !jobId) return;
+    let cancelled = false;
+    void robotMapService.checkJobQrStepStatus(jobId, authJobStepId).then((stepResult) => {
+      if (!cancelled && stepResult?.robotId) {
+        setResolvedJobRobotId(stepResult.robotId);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [active, authJobStepId, jobId, robotId]);
 
   const onSuccessRef = useRef(onSuccessComplete);
   onSuccessRef.current = onSuccessComplete;
@@ -59,72 +76,47 @@ export function QrStaffCameraOverlay({
         ? 'XÁC THỰC QR NGƯỜI NHẬN'
         : 'CHỜ STAFF QUÉT MÃ QR';
 
+  useEffect(() => {
+    setEffectiveExpiresAt(expiresAt ?? null);
+  }, [authJobStepId, expiresAt, jobId]);
+
   // Đếm ngược thời hạn phiên QR (nếu server cung cấp expiresAt)
   useEffect(() => {
-    if (!expiresAt) {
+    if (!effectiveExpiresAt) {
       setRemainingSec(null);
       return;
     }
     const updateCountdown = () => {
-      const diffSec = Math.max(0, Math.ceil((Date.parse(expiresAt) - getServerNowMs()) / 1000));
-      setRemainingSec(Number.isFinite(diffSec) ? diffSec : null);
+      const targetMs = Date.parse(effectiveExpiresAt);
+      if (!Number.isFinite(targetMs)) {
+        setRemainingSec(null);
+        return;
+      }
+      const diffSec = Math.max(0, Math.ceil((targetMs - getServerNowMs()) / 1000));
+      setRemainingSec(diffSec);
     };
     updateCountdown();
     const timer = setInterval(updateCountdown, 1000);
     return () => clearInterval(timer);
-  }, [expiresAt]);
+  }, [effectiveExpiresAt]);
 
-  useEffect(() => {
-    setPreviewState(createInitialCameraPreviewState(previewSessionKey));
-  }, [previewSessionKey]);
+  const isExpired = remainingSec === 0;
+  const shouldStreamCamera = phase === 'scanning' && active && Boolean(jobId) && !isExpired;
+  const effectiveRobotId = robotId || resolvedJobRobotId || apiClient.getRobotId() || null;
 
-  // Display frames from the robot camera, scoped to the active QR step.
-  useEffect(() => {
-    if (phase !== 'scanning' || !active || !jobId) return;
+  const {
+    previewState,
+    streamConfig,
+    handleStreamEvent,
+    handleStreamError,
+    reconnect,
+  } = useDeliveryLiveCamera({
+    active: shouldStreamCamera,
+    robotId: effectiveRobotId,
+    sessionKey: previewSessionKey,
+  });
 
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let abortCtrl: AbortController | null = null;
-    let inFlight = false;
-    const freshnessTimer = setInterval(() => {
-      if (!cancelled) {
-        setPreviewState(prev => evaluateCameraPreviewFreshness(prev, getServerNowMs()));
-      }
-    }, 1_000);
-
-    const pollFrame = async () => {
-      if (cancelled || inFlight) return;
-      inFlight = true;
-      let nextDelay = CAMERA_POLL_MS;
-      abortCtrl = new AbortController();
-      try {
-        const res = await robotMapService.fetchJobCameraPreview(jobId, abortCtrl.signal);
-        if (cancelled) return;
-        setPreviewState(prev =>
-          applyCameraPreviewResponse(prev, res, getServerNowMs(), previewSessionKey),
-        );
-        if ([0, 401, 403, 404].includes(res.status) || res.status >= 500) {
-          nextDelay = 2_500;
-        }
-      } finally {
-        abortCtrl = null;
-        inFlight = false;
-        if (!cancelled) {
-          timer = setTimeout(() => { void pollFrame(); }, nextDelay);
-        }
-      }
-    };
-
-    void pollFrame();
-    return () => {
-      cancelled = true;
-      abortCtrl?.abort();
-      if (timer) clearTimeout(timer);
-      clearInterval(freshnessTimer);
-    };
-  }, [active, jobId, phase, previewSessionKey]);
-
-  // 2. Theo dõi trạng thái hoàn tất quét QR của Staff
+  // Theo dõi trạng thái hoàn tất quét QR từ BE/Pi
   useEffect(() => {
     if (phase !== 'scanning' || !active || !jobId) return;
 
@@ -139,13 +131,32 @@ export function QrStaffCameraOverlay({
         const activeWindow = await robotApiService.getStaffQrScanWindow(jobId);
         if (cancelled) return;
 
+        if (
+          activeWindow?.expiresAt &&
+          (!authJobStepId || activeWindow.authJobStepId.toLowerCase() === authJobStepId.toLowerCase())
+        ) {
+          const incomingMs = Date.parse(activeWindow.expiresAt);
+          if (Number.isFinite(incomingMs)) {
+            setEffectiveExpiresAt((prev) => {
+              if (!prev) return activeWindow.expiresAt;
+              const prevMs = Date.parse(prev);
+              return Number.isFinite(prevMs) && incomingMs < prevMs ? activeWindow.expiresAt : prev;
+            });
+          }
+        }
+
         const challengeMoved =
           !activeWindow ||
-          (authJobStepId !== null && activeWindow.authJobStepId !== authJobStepId);
+          (authJobStepId !== null &&
+            activeWindow.authJobStepId.toLowerCase() !== authJobStepId.toLowerCase());
 
-        if (challengeMoved) {
+        if (challengeMoved || isExpired) {
           const stepResult = await robotMapService.checkJobQrStepStatus(jobId, authJobStepId);
           if (cancelled) return;
+
+          if (stepResult?.robotId) {
+            setResolvedJobRobotId((prev) => prev || stepResult.robotId || null);
+          }
 
           if (stepResult?.verified) {
             setPhase('success');
@@ -155,16 +166,31 @@ export function QrStaffCameraOverlay({
 
           if (
             stepResult &&
-            (['CANCELLED', 'FAILED'].includes(stepResult.jobStatus) ||
-              ['CANCELLED', 'FAILED', 'TIMED_OUT'].includes(stepResult.stepStatus || ''))
+            (Boolean(stepResult.cancelRequestedAt || stepResult.interruptionRequestedAt) ||
+              ['CANCELLED', 'FAILED'].includes(stepResult.jobStatus) ||
+              ['CANCELLED', 'FAILED', 'TIMED_OUT'].includes(stepResult.stepStatus || '') ||
+              Boolean(stepResult.authMethod && stepResult.authMethod !== 'QR_CODE') ||
+              Boolean(
+                authJobStepId &&
+                  stepResult.selectedJobStepId &&
+                  stepResult.selectedJobStepId.toLowerCase() !== authJobStepId.toLowerCase(),
+              ) ||
+              stepResult.jobStatus === 'SUCCEEDED')
           ) {
+            onDismissRef.current(authJobStepId);
+            return;
+          }
+
+          if (isExpired && !activeWindow) {
             onDismissRef.current(authJobStepId);
             return;
           }
 
           if (
             stepResult &&
-            (stepResult.stepStatus === 'RUNNING' || stepResult.stepStatus === 'PENDING' || stepResult.stepStatus === 'RETRYING')
+            (stepResult.stepStatus === 'RUNNING' ||
+              stepResult.stepStatus === 'PENDING' ||
+              stepResult.stepStatus === 'RETRYING')
           ) {
             return;
           }
@@ -194,15 +220,15 @@ export function QrStaffCameraOverlay({
 
     timer = setTimeout(() => {
       void checkVerification();
-    }, VERIFY_POLL_MS);
+    }, isExpired ? 100 : VERIFY_POLL_MS);
 
     return () => {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [active, authJobStepId, jobId, phase]);
+  }, [active, authJobStepId, isExpired, jobId, phase]);
 
-  // 3. Sau khi hiển thị dấu tích thành công + tiếng "tin", tự động quay lại Map
+  // Sau khi hiển thị dấu tích thành công + tiếng "tin", tự động quay lại Map
   useEffect(() => {
     if (phase !== 'success') return;
     const timer = setTimeout(() => {
@@ -231,13 +257,16 @@ export function QrStaffCameraOverlay({
     <RobotAuthCameraView
       mode="qr"
       testID="qr-camera-wait-screen"
-      preview={previewState.sessionKey === previewSessionKey
-        ? previewState
-        : createInitialCameraPreviewState(previewSessionKey)}
+      preview={previewState}
       title={legLabel}
       remainingSec={remainingSec}
       statusText="Đang chờ robot xác thực mã QR"
-      expired={remainingSec === 0}
+      expired={isExpired}
+      onReconnect={reconnect}
+      liveStreamHtml={streamConfig?.html ?? null}
+      liveStreamKey={streamConfig?.reloadKey ?? null}
+      onLiveStreamMessage={handleStreamEvent}
+      onLiveStreamError={handleStreamError}
     />
   );
 }

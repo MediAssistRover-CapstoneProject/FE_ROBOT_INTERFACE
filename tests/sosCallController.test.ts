@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('expo-constants', () => ({
@@ -13,6 +15,8 @@ import {
   isMatchingSosMediaSession,
   isServerRingExpiredSession,
   isStaffAnsweredMediaState,
+  SOS_ENDED_RETURN_DELAY_MS,
+  SOS_FINAL_CHECK_TIMEOUT_MS,
   SOS_POLL_INTERVAL_MS,
   SOS_RING_TIMEOUT_MS,
   SOS_TIMEOUT_RETURN_DELAY_MS,
@@ -700,5 +704,210 @@ describe('createSosCallController', () => {
     // Disposing controller2 stops SSE cleanly
     controller2.dispose();
     expect(unsub2).toHaveBeenCalledTimes(1);
+  });
+
+  it('tracks ringDeadlineAtMs while WAITING_STAFF, clears on CONNECTED, and sets autoReturnAtMs on timeout', async () => {
+    let emitSse: ((evt: DeviceMediaSessionEvent) => void) | null = null;
+    const onNavigateBackToMap = vi.fn();
+    let latest!: SosCallSnapshot;
+
+    const controller = createSosCallController({
+      sosParams: { description: 'Deadline tracking', severity: 'CRITICAL' },
+      deps: {
+        triggerSos: async () => makeSosResponse('inc-dead-1', 'robot-001'),
+        getIncidentStatus: async (id) => makeIncidentStatus(id, 'OPEN'),
+        getDeviceMediaSession: async () => ({ enabled: true, session: null }),
+        subscribeMediaEvents: (onEvent) => {
+          emitSse = onEvent;
+          return () => undefined;
+        },
+        getRobotId: () => 'robot-001',
+      },
+      onStateChange: (snap) => {
+        latest = snap;
+      },
+      onNavigateBackToMap,
+    });
+
+    controller.start();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(latest.ringDeadlineAtMs).toBe(Date.now() + SOS_RING_TIMEOUT_MS);
+    expect(latest.autoReturnAtMs).toBeNull();
+
+    // Staff answers -> clears ringDeadlineAtMs & autoReturnAtMs
+    emitSse!({
+      enabled: true,
+      session: {
+        sessionId: 'sess-dead-1',
+        incidentId: 'inc-dead-1',
+        robotId: 'robot-001',
+        mode: 'ASSIST',
+        state: 'ACTIVE',
+      },
+    });
+    expect(latest.callState).toBe('CONNECTED');
+    expect(latest.ringDeadlineAtMs).toBeNull();
+    expect(latest.autoReturnAtMs).toBeNull();
+    controller.dispose();
+
+    // Timeout path populates autoReturnAtMs and clears ringDeadlineAtMs
+    let timedOutLatest!: SosCallSnapshot;
+    const onNavTimeout = vi.fn();
+    const timeoutController = createSosCallController({
+      sosParams: { description: 'Timeout deadline', severity: 'CRITICAL' },
+      deps: {
+        triggerSos: async () => makeSosResponse('inc-dead-2', 'robot-001'),
+        getIncidentStatus: async (id) => makeIncidentStatus(id, 'OPEN'),
+        getDeviceMediaSession: async () => ({ enabled: true, session: null }),
+        getRobotId: () => 'robot-001',
+      },
+      onStateChange: (snap) => {
+        timedOutLatest = snap;
+      },
+      onNavigateBackToMap: onNavTimeout,
+    });
+
+    timeoutController.start();
+    await vi.advanceTimersByTimeAsync(SOS_RING_TIMEOUT_MS);
+    expect(timedOutLatest.callState).toBe('RING_TIMED_OUT');
+    expect(timedOutLatest.ringDeadlineAtMs).toBeNull();
+    expect(timedOutLatest.autoReturnAtMs).toBe(Date.now() + SOS_TIMEOUT_RETURN_DELAY_MS);
+    await vi.advanceTimersByTimeAsync(SOS_TIMEOUT_RETURN_DELAY_MS);
+    expect(onNavTimeout).toHaveBeenCalledTimes(1);
+    timeoutController.dispose();
+  });
+
+  it('does not hang at 60s timeout if getDeviceMediaSession() stalls and returns to map after finalCheckTimeoutMs', async () => {
+    const onNavigateBackToMap = vi.fn();
+    let latest!: SosCallSnapshot;
+
+    const controller = createSosCallController({
+      sosParams: { description: 'Hung final poll', severity: 'CRITICAL' },
+      deps: {
+        triggerSos: async () => makeSosResponse('inc-hang-1', 'robot-001'),
+        getIncidentStatus: async (id) => makeIncidentStatus(id, 'OPEN'),
+        getDeviceMediaSession: () => new Promise<DeviceMediaSessionEvent | null>(() => undefined),
+        getRobotId: () => 'robot-001',
+      },
+      onStateChange: (snap) => {
+        latest = snap;
+      },
+      onNavigateBackToMap,
+    });
+
+    controller.start();
+    await vi.advanceTimersByTimeAsync(SOS_RING_TIMEOUT_MS + SOS_FINAL_CHECK_TIMEOUT_MS);
+
+    expect(latest.callState).toBe('RING_TIMED_OUT');
+    expect(latest.unansweredNotice).toBe(SOS_UNANSWERED_NOTICE);
+    expect(onNavigateBackToMap).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(SOS_TIMEOUT_RETURN_DELAY_MS);
+    expect(onNavigateBackToMap).toHaveBeenCalledTimes(1);
+    controller.dispose();
+  });
+
+  it('auto-returns to map after post-answer ENDED session or terminal incident while initial FAILED never auto-exits', async () => {
+    // Subcase A: post-answer ENDED triggers return after SOS_ENDED_RETURN_DELAY_MS
+    let emitSse: ((evt: DeviceMediaSessionEvent) => void) | null = null;
+    const onNavEnded = vi.fn();
+    let latestEnded!: SosCallSnapshot;
+
+    const endedCtrl = createSosCallController({
+      sosParams: { description: 'Ended call return', severity: 'CRITICAL' },
+      deps: {
+        triggerSos: async () => makeSosResponse('inc-end-1', 'robot-001'),
+        getIncidentStatus: async (id) => makeIncidentStatus(id, 'ACKNOWLEDGED'),
+        getDeviceMediaSession: async () => ({ enabled: true, session: null }),
+        subscribeMediaEvents: (onEvent) => {
+          emitSse = onEvent;
+          return () => undefined;
+        },
+        getRobotId: () => 'robot-001',
+      },
+      onStateChange: (snap) => {
+        latestEnded = snap;
+      },
+      onNavigateBackToMap: onNavEnded,
+    });
+
+    endedCtrl.start();
+    await vi.advanceTimersByTimeAsync(100);
+    emitSse!({
+      enabled: true,
+      session: {
+        sessionId: 'sess-end-1',
+        incidentId: 'inc-end-1',
+        robotId: 'robot-001',
+        mode: 'ASSIST',
+        state: 'ACTIVE',
+      },
+    });
+    expect(latestEnded.callState).toBe('CONNECTED');
+
+    emitSse!({
+      enabled: true,
+      session: {
+        sessionId: 'sess-end-1',
+        incidentId: 'inc-end-1',
+        robotId: 'robot-001',
+        mode: 'ASSIST',
+        state: 'ENDED',
+        endReason: 'STAFF_ENDED',
+      },
+    });
+    expect(latestEnded.callState).toBe('ENDED');
+    expect(latestEnded.autoReturnAtMs).toBe(Date.now() + SOS_ENDED_RETURN_DELAY_MS);
+    expect(onNavEnded).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(SOS_ENDED_RETURN_DELAY_MS);
+    expect(onNavEnded).toHaveBeenCalledTimes(1);
+    endedCtrl.dispose();
+
+    // Subcase B: terminal incident (RESOLVED / CLOSED / FALSE_ALARM) auto-returns
+    for (const termStatus of ['RESOLVED', 'CLOSED', 'FALSE_ALARM'] as const) {
+      const onNavTerm = vi.fn();
+      let latestTerm!: SosCallSnapshot;
+      const termCtrl = createSosCallController({
+        sosParams: { description: `Terminal ${termStatus}`, severity: 'CRITICAL' },
+        deps: {
+          triggerSos: async () => makeSosResponse(`inc-${termStatus}`, 'robot-001'),
+          getIncidentStatus: async (id) => makeIncidentStatus(id, termStatus),
+          getDeviceMediaSession: async () => ({ enabled: true, session: null }),
+          getRobotId: () => 'robot-001',
+        },
+        onStateChange: (snap) => {
+          latestTerm = snap;
+        },
+        onNavigateBackToMap: onNavTerm,
+      });
+
+      termCtrl.start();
+      await vi.advanceTimersByTimeAsync(SOS_POLL_INTERVAL_MS);
+      expect(latestTerm.incidentState).toBe(termStatus);
+      expect(latestTerm.callState).toBe('ENDED');
+      await vi.advanceTimersByTimeAsync(SOS_ENDED_RETURN_DELAY_MS);
+      expect(onNavTerm).toHaveBeenCalledTimes(1);
+      termCtrl.dispose();
+    }
+  });
+
+  it('wires SosCallScreen auto-return directly to Home with showMap: true and PatientHubScreen honors route.params.showMap', () => {
+    const sosScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/features/emergency/SosCallScreen.tsx'),
+      'utf8',
+    );
+    expect(sosScreenSrc).toContain("navigation.navigate('Home'");
+    expect(sosScreenSrc).toContain('showMap: true');
+    expect(sosScreenSrc).toContain('sosReturnNotice');
+
+    const hubSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/features/patient/PatientHubScreen.tsx'),
+      'utf8',
+    );
+    expect(hubSrc).toContain('params.showMap');
+    expect(hubSrc).toContain('setManualMapInIdle(true)');
+    expect(hubSrc).toContain('params.sosReturnNotice');
   });
 });

@@ -81,6 +81,7 @@ export type ActiveAuthOverlayState =
       method: 'QR_CODE';
       jobId: string;
       authJobStepId: string | null;
+      robotId?: string | null;
       stepCode: string | null;
       purpose?: DeliveryAuthPurpose;
       expiresAt?: string | null;
@@ -288,6 +289,13 @@ export async function resolveAuthenticateOverlayForSnapshot(
     ) {
       return null;
     }
+    if (
+      stepInfo.robotId &&
+      snap.robotId &&
+      stepInfo.robotId.toLowerCase() !== snap.robotId.toLowerCase()
+    ) {
+      return null;
+    }
     if (isJobOrStepTerminalFailure(stepInfo)) return null;
     if (stepInfo.verified || stepInfo.stepStatus === 'SUCCEEDED' || stepInfo.jobStatus === 'SUCCEEDED') {
       return null;
@@ -295,7 +303,7 @@ export async function resolveAuthenticateOverlayForSnapshot(
     if (stepInfo.jobStatus && stepInfo.jobStatus !== 'RUNNING') {
       return null;
     }
-    if (stepInfo.stepStatus && stepInfo.stepStatus !== 'RUNNING') {
+    if (stepInfo.stepStatus && stepInfo.stepStatus !== 'RUNNING' && stepInfo.stepStatus !== 'PENDING') {
       return null;
     }
     if (
@@ -381,7 +389,7 @@ export async function resolveAuthenticateOverlayForSnapshot(
       jobId: matchingFaceWin.jobId,
       authJobStepId: matchingFaceWin.authJobStepId,
       sessionId: matchingFaceWin.sessionId,
-      robotId: expectedRobot ?? snap.robotId ?? stepInfo?.robotId ?? null,
+      robotId: stepInfo?.robotId ?? snap.robotId ?? expectedRobot ?? null,
       stepCode: snap.selectedStepCode ?? stepInfo?.stepCode ?? null,
       purpose: 'DELIVERY_RECEIVER',
       expiresAt: matchingFaceWin.expiresAt,
@@ -412,16 +420,18 @@ export async function resolveAuthenticateOverlayForSnapshot(
         method: 'QR_CODE',
         jobId: matchingQr.jobId,
         authJobStepId: matchingQr.authJobStepId,
+        robotId: stepInfo?.robotId ?? snap.robotId ?? expectedRobot ?? null,
         stepCode: snap.selectedStepCode ?? stepInfo?.stepCode ?? null,
         purpose: matchingQr.purpose ?? qrFallbackPurpose,
         expiresAt: matchingQr.expiresAt,
       };
     }
-    if (stepId && stepInfo?.stepStatus === 'RUNNING') {
+    if (stepId && (stepInfo?.stepStatus === 'RUNNING' || stepInfo?.stepStatus === 'PENDING')) {
       return {
         method: 'QR_CODE',
         jobId,
         authJobStepId: stepId,
+        robotId: stepInfo?.robotId ?? snap.robotId ?? expectedRobot ?? null,
         stepCode: snap.selectedStepCode ?? stepInfo?.stepCode ?? null,
         purpose: qrFallbackPurpose,
         expiresAt: stepInfo?.expiresAt ?? null,
@@ -438,6 +448,7 @@ export async function resolveAuthenticateOverlayForSnapshot(
       method: 'QR_CODE',
       jobId: challenge.jobId,
       authJobStepId: challenge.authJobStepId,
+      robotId: stepInfo?.robotId ?? snap.robotId ?? expectedRobot ?? null,
       stepCode: snap.selectedStepCode ?? stepInfo?.stepCode ?? null,
       purpose: challenge.purpose ?? qrFallbackPurpose,
       expiresAt: challenge.expiresAt,
@@ -449,11 +460,12 @@ export async function resolveAuthenticateOverlayForSnapshot(
     return faceOverlay;
   }
 
-  if (stepId && stepInfo?.stepStatus === 'RUNNING') {
+  if (stepId && (stepInfo?.stepStatus === 'RUNNING' || stepInfo?.stepStatus === 'PENDING')) {
     return {
       method: 'QR_CODE',
       jobId,
       authJobStepId: stepId,
+      robotId: stepInfo?.robotId ?? snap.robotId ?? expectedRobot ?? null,
       stepCode: snap.selectedStepCode ?? stepInfo?.stepCode ?? null,
       purpose: qrFallbackPurpose,
       expiresAt: stepInfo?.expiresAt ?? null,
@@ -809,8 +821,9 @@ export class FaceAuthController {
           this.transitionToTerminal('cancelled', 'Nhiệm vụ đã chuyển sang robot khác.');
           return;
         }
-        // Đồng bộ metadata người nhận & địa điểm từ BE nếu chưa có
+        // Đồng bộ metadata người nhận, robotId của job & địa điểm từ BE nếu chưa có
         this.emit({
+          robotId: this.state.robotId ?? stepInfo.robotId ?? null,
           serviceRequestId: this.state.serviceRequestId ?? stepInfo.serviceRequestId ?? null,
           requestCode: this.state.requestCode ?? stepInfo.requestCode ?? null,
           expectedAccountId: this.state.expectedAccountId ?? stepInfo.expectedAccountId ?? null,
@@ -839,7 +852,7 @@ export class FaceAuthController {
       }
 
       // 3. Phát hiện mất kết nối khi không thể liên lạc được cả 2 đầu API
-      if (!faceResult.ok || (!faceWin && !stepInfo)) {
+      if (!faceWin && !stepInfo) {
         if (this.state.expiresAt && Date.parse(this.state.expiresAt) <= this.now()) {
           this.transitionToTerminal('expired', 'Cửa sổ xác thực khuôn mặt đã hết hạn.', {
             isOffline: !faceResult.ok || !stepResult.ok,

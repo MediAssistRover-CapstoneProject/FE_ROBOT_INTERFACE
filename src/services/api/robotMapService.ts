@@ -6,8 +6,12 @@ import {
   MapPlanPoint,
 } from '../../components/map/BackendHospitalMap';
 import { NavigationGuidanceResult } from '../../features/navigation/navigationGuidance';
+import {
+  parseFiniteCoord,
+  parseFiniteYaw,
+} from '../../features/navigation/poseInterpolation';
 import { DEFAULT_ROBOT_CODE, generateUuid } from './config';
-import { parseDeviceJwtClaims } from './client';
+import { apiClient, parseDeviceJwtClaims } from './client';
 import { robotApiService } from './robotApiService';
 import {
   getServerNowMs,
@@ -281,6 +285,7 @@ const VIEWER_LOGIN_COOLDOWN_MS = 20_000;
 const ROBOT_LOOKUP_COOLDOWN_MS = 30_000;
 
 let cachedViewerToken: string | null = null;
+let cachedViewerAccountId: string | null = null;
 let tokenExpiresAt = 0;
 let viewerTokenPromise: Promise<string | null> | null = null;
 let viewerLoginCooldownUntil = 0;
@@ -308,9 +313,12 @@ export interface ActiveVoiceInteractionSummary {
 export interface RobotSnapshotSummary {
   robotId?: string | null;
   robotName?: string | null;
+  currentMapId?: string | null;
+  mapAssetHash?: string | null;
   observedAt?: string | null;
   pose: MapRobotPose | null;
   isPoseLive: boolean;
+  heartbeatFresh?: boolean;
   status: string;
   batteryRaw: number;
   mqttConnected: boolean;
@@ -319,8 +327,11 @@ export interface RobotSnapshotSummary {
   planEndpointName?: string | null;
   backendGuidance?: NavigationGuidanceResult | null;
   sessionMapId?: string | null;
+  sessionMapAssetHash?: string | null;
   sessionId?: string | null;
   sessionState?: string | null;
+  navigationSessionId?: string | null;
+  initializationRevision?: number | null;
   activeJobId?: string | null;
   selectedJobStepId?: string | null;
   selectedStepType?: string | null;
@@ -334,6 +345,7 @@ export interface JobCameraPreviewFrame {
   dataUri: string | null;
   capturedAt: string | null;
   revision: string | null;
+  authJobStepId?: string | null;
   receivedAtMs?: number;
   errorMessage?: string;
 }
@@ -389,33 +401,27 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return result;
 }
 
-function buildSnapshotSummary(snapshot: any, guidData: any): RobotSnapshotSummary {
-  recordServerTime(typeof snapshot?.observedAt === 'string' ? snapshot.observedAt : null);
-  recordServerTime(typeof guidData?.observedAt === 'string' ? guidData.observedAt : null);
-  const p = snapshot?.latestPose;
-  const pose: MapRobotPose | null =
-    p && Number.isFinite(Number(p.xM)) && Number.isFinite(Number(p.yM))
-      ? {
-          xM: Number(p.xM),
-          yM: Number(p.yM),
-          yawRad: Number(p.yawRad) || 0,
-          fresh: Boolean(p.fresh),
-          mapId: p.mapId,
-        }
-      : null;
-
-  const rawPlan = guidData?.plan || snapshot?.navigationPlan;
-  let navigationPlan: MapPlanPoint[] | null = null;
+export function parseNavigationPlanPoints(rawPlan: any): MapPlanPoint[] | null {
   const rawPoints = rawPlan?.points;
-  if (Array.isArray(rawPoints) && rawPoints.length >= 2) {
-    navigationPlan = rawPoints
-      .map((pt: any) => ({
-        xM: Number(pt?.xM ?? pt?.x_m ?? pt?.x),
-        yM: Number(pt?.yM ?? pt?.y_m ?? pt?.y),
-      }))
-      .filter((pt) => Number.isFinite(pt.xM) && Number.isFinite(pt.yM));
+  if (!Array.isArray(rawPoints) || rawPoints.length < 2) {
+    return null;
   }
+  const pts = rawPoints
+    .map((pt: any) => {
+      const xM = parseFiniteCoord(pt?.xM ?? pt?.x_m ?? pt?.x);
+      const yM = parseFiniteCoord(pt?.yM ?? pt?.y_m ?? pt?.y);
+      return xM !== null && yM !== null ? { xM, yM } : null;
+    })
+    .filter((pt): pt is MapPlanPoint => pt !== null);
+  return pts.length >= 2 ? pts : null;
+}
 
+export function buildNavigationGuidanceFromRaw(
+  rawPlanInput: any,
+  guidData: any,
+): { navigationPlan: MapPlanPoint[] | null; planEndpointId: string | null; planEndpointName: string | null; backendGuidance: NavigationGuidanceResult | null } {
+  const rawPlan = guidData?.plan || rawPlanInput;
+  const navigationPlan = parseNavigationPlanPoints(rawPlan);
   let backendGuidance: NavigationGuidanceResult | null = null;
   if (
     guidData &&
@@ -447,14 +453,14 @@ function buildSnapshotSummary(snapshot: any, guidData: any): RobotSnapshotSummar
       remainingCm: remCm,
       turn:
         guidData.turn &&
-        Number.isFinite(Number(guidData.turn.xM)) &&
-        Number.isFinite(Number(guidData.turn.yM))
+        parseFiniteCoord(guidData.turn.xM) !== null &&
+        parseFiniteCoord(guidData.turn.yM) !== null
           ? { xM: Number(guidData.turn.xM), yM: Number(guidData.turn.yM) }
           : undefined,
       projection:
         guidData.projection &&
-        Number.isFinite(Number(guidData.projection.xM)) &&
-        Number.isFinite(Number(guidData.projection.yM))
+        parseFiniteCoord(guidData.projection.xM) !== null &&
+        parseFiniteCoord(guidData.projection.yM) !== null
           ? { xM: Number(guidData.projection.xM), yM: Number(guidData.projection.yM) }
           : undefined,
       segmentIndex:
@@ -469,33 +475,162 @@ function buildSnapshotSummary(snapshot: any, guidData: any): RobotSnapshotSummar
       observedAt: guidData.observedAt,
     };
   }
-
   return {
-    robotId: snapshot?.robot?.robotId || null,
-    robotName: snapshot?.robot?.robotName || snapshot?.robot?.robotCode || null,
-    observedAt: typeof snapshot?.observedAt === 'string' ? snapshot.observedAt : null,
-    pose,
-    isPoseLive: Boolean(
-      snapshot?.mqttConnected && snapshot?.heartbeatFresh && p?.fresh !== false
-    ),
-    status: snapshot?.robot?.status || 'IDLE',
-    batteryRaw: snapshot?.robot?.batteryRaw || 7850,
-    mqttConnected: Boolean(snapshot?.mqttConnected),
-    navigationPlan:
-      navigationPlan && navigationPlan.length >= 2 ? navigationPlan : null,
+    navigationPlan: navigationPlan && navigationPlan.length >= 2 ? navigationPlan : null,
     planEndpointId: rawPlan?.endpointId || null,
     planEndpointName: rawPlan?.endpointName || null,
     backendGuidance,
-    sessionMapId: snapshot?.navigationSession?.mapId || null,
-    sessionId: snapshot?.navigationSession?.sessionId || null,
-    sessionState: snapshot?.navigationSession?.state || null,
-    activeJobId: snapshot?.activeJobId || null,
-    selectedJobStepId: snapshot?.selectedJobStepId || null,
-    selectedStepType: snapshot?.selectedStepType || null,
-    selectedStepCode: snapshot?.selectedStepCode || null,
-    dispatchReady: Boolean(snapshot?.dispatchReady),
+  };
+}
+
+export function buildSnapshotSummary(snapshot: any, guidData: any): RobotSnapshotSummary {
+  const rawSnap =
+    snapshot &&
+    typeof snapshot === 'object' &&
+    snapshot.data &&
+    snapshot.robot === undefined &&
+    snapshot.latestPose === undefined
+      ? snapshot.data
+      : snapshot;
+
+  recordServerTime(typeof rawSnap?.observedAt === 'string' ? rawSnap.observedAt : null);
+  recordServerTime(typeof guidData?.observedAt === 'string' ? guidData.observedAt : null);
+  const p = rawSnap?.latestPose;
+  const parsedXM = parseFiniteCoord(p?.xM);
+  const parsedYM = parseFiniteCoord(p?.yM);
+  const poseMapId =
+    typeof p?.mapId === 'string' && p.mapId.trim().length > 0 ? p.mapId.trim() : undefined;
+  const navigationSessionId =
+    typeof rawSnap?.navigationSession?.sessionId === 'string' &&
+    rawSnap.navigationSession.sessionId.trim().length > 0
+      ? rawSnap.navigationSession.sessionId.trim()
+      : null;
+  const initializationRevision = parseFiniteCoord(
+    rawSnap?.navigationSession?.initialization?.revision,
+  );
+  const poseRobotId =
+    typeof rawSnap?.robot?.robotId === 'string' && rawSnap.robot.robotId.trim().length > 0
+      ? rawSnap.robot.robotId.trim()
+      : typeof p?.robotId === 'string' && p.robotId.trim().length > 0
+        ? p.robotId.trim()
+        : undefined;
+  const pose: MapRobotPose | null =
+    p && parsedXM !== null && parsedYM !== null
+      ? {
+          robotId: poseRobotId,
+          xM: parsedXM,
+          yM: parsedYM,
+          yawRad: parseFiniteYaw(p.yawRad, 0),
+          fresh: Boolean(p.fresh),
+          capturedAt: typeof p.capturedAt === 'string' ? p.capturedAt : null,
+          receivedAt: typeof p.receivedAt === 'string' ? p.receivedAt : null,
+          mapId: poseMapId,
+          navigationSessionId,
+          initializationRevision,
+        }
+      : null;
+
+  const {
+    navigationPlan,
+    planEndpointId,
+    planEndpointName,
+    backendGuidance,
+  } = buildNavigationGuidanceFromRaw(rawSnap?.navigationPlan, guidData);
+
+  return {
+    robotId: rawSnap?.robot?.robotId || null,
+    robotName: rawSnap?.robot?.robotName || rawSnap?.robot?.robotCode || null,
+    currentMapId: rawSnap?.robot?.currentMapId || null,
+    mapAssetHash: rawSnap?.robot?.mapAssetHash || null,
+    observedAt: typeof rawSnap?.observedAt === 'string' ? rawSnap.observedAt : null,
+    pose,
+    isPoseLive: Boolean(
+      rawSnap?.mqttConnected && rawSnap?.heartbeatFresh && p?.fresh === true && pose !== null
+    ),
+    heartbeatFresh: Boolean(rawSnap?.heartbeatFresh),
+    status: rawSnap?.robot?.status || 'IDLE',
+    batteryRaw: rawSnap?.robot?.batteryRaw || 7850,
+    mqttConnected: Boolean(rawSnap?.mqttConnected),
+    navigationPlan:
+      navigationPlan && navigationPlan.length >= 2 ? navigationPlan : null,
+    planEndpointId,
+    planEndpointName,
+    backendGuidance,
+    sessionMapId: rawSnap?.navigationSession?.mapId || null,
+    sessionMapAssetHash: rawSnap?.navigationSession?.mapAssetHash || null,
+    sessionId: rawSnap?.navigationSession?.sessionId || null,
+    sessionState: rawSnap?.navigationSession?.state || null,
+    navigationSessionId,
+    initializationRevision,
+    activeJobId: rawSnap?.activeJobId || null,
+    selectedJobStepId: rawSnap?.selectedJobStepId || null,
+    selectedStepType: rawSnap?.selectedStepType || null,
+    selectedStepCode: rawSnap?.selectedStepCode || null,
+    dispatchReady: Boolean(rawSnap?.dispatchReady),
     snapshotReachable: true,
   };
+}
+
+function isMapActive(map: MapResponse): boolean {
+  return !map.status || String(map.status).trim().toUpperCase() === 'ACTIVE';
+}
+
+export function selectBestHospitalMap(params: {
+  maps: MapResponse[];
+  endpoints: EndpointResponse[];
+  preferredMapId?: string | null;
+  liveSessionMapId?: string | null;
+  robotCurrentMapId?: string | null;
+  poseMapId?: string | null;
+}): MapResponse {
+  const { maps, endpoints, preferredMapId, liveSessionMapId, robotCurrentMapId, poseMapId } = params;
+  if (!Array.isArray(maps) || maps.length === 0) {
+    return DEFAULT_HOSPITAL_MAP;
+  }
+
+  const endpointCountByMap = new Map<string, number>();
+  for (const ep of endpoints) {
+    if (ep.mapId) {
+      endpointCountByMap.set(ep.mapId, (endpointCountByMap.get(ep.mapId) || 0) + 1);
+    }
+  }
+
+  const findById = (id?: string | null) =>
+    id ? maps.find((m) => m.mapId === id) ?? null : null;
+
+  const byPreferred = findById(preferredMapId);
+  if (byPreferred) return byPreferred;
+
+  const liveSessionMap = findById(liveSessionMapId);
+  if (
+    liveSessionMap &&
+    (isMapActive(liveSessionMap) || (endpointCountByMap.get(liveSessionMap.mapId) || 0) > 0)
+  ) {
+    return liveSessionMap;
+  }
+
+  const activeMaps = maps.filter(isMapActive);
+
+  if (robotCurrentMapId) {
+    const activeRobotMap = activeMaps.find((m) => m.mapId === robotCurrentMapId);
+    if (activeRobotMap) return activeRobotMap;
+    const anyRobotMap = findById(robotCurrentMapId);
+    if (anyRobotMap) return anyRobotMap;
+  }
+
+  if (poseMapId) {
+    const activePoseMap = activeMaps.find((m) => m.mapId === poseMapId);
+    if (activePoseMap) return activePoseMap;
+  }
+
+  const byEndpointCountDesc = (a: MapResponse, b: MapResponse) =>
+    (endpointCountByMap.get(b.mapId) || 0) - (endpointCountByMap.get(a.mapId) || 0);
+
+  if (activeMaps.length > 0) {
+    return [...activeMaps].sort(byEndpointCountDesc)[0] || activeMaps[0] || DEFAULT_HOSPITAL_MAP;
+  }
+
+  return [...maps].sort(byEndpointCountDesc)[0] || maps[0] || DEFAULT_HOSPITAL_MAP;
 }
 
 export const POLL_INTERVAL_ACTIVE_MS = 2_500;
@@ -528,6 +663,7 @@ class RobotMapService {
    */
   public resetViewerCache() {
     cachedViewerToken = null;
+    cachedViewerAccountId = null;
     tokenExpiresAt = 0;
     viewerTokenPromise = null;
     viewerLoginCooldownUntil = 0;
@@ -576,6 +712,7 @@ class RobotMapService {
                 ? claims.exp * 1000
                 : Date.now() + 3600 * 1000;
             cachedViewerToken = String(data.accessToken);
+            cachedViewerAccountId = null;
             tokenExpiresAt = expMs;
             viewerLoginCooldownUntil = 0;
             return cachedViewerToken;
@@ -591,6 +728,53 @@ class RobotMapService {
     })();
 
     return viewerTokenPromise;
+  }
+
+  /**
+   * Lấy token và accountId của phiên viewer hiện tại để mở luồng camera MONITOR
+   * scoped đúng tài khoản đang xem, tuyệt đối không chạm phiên SOS/ASSIST của người khác.
+   */
+  public async getViewerSession(): Promise<{ token: string; accountId: string | null } | null> {
+    const token = await this.getViewerToken();
+    if (!token) return null;
+    if (cachedViewerAccountId) {
+      return { token, accountId: cachedViewerAccountId };
+    }
+    try {
+      const res = await fetch(`${REMOTE_API_BASE}/auth/me`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+      });
+      if (res.status === 401) {
+        cachedViewerToken = null;
+        cachedViewerAccountId = null;
+        tokenExpiresAt = 0;
+        const refreshed = await this.getViewerToken();
+        if (!refreshed) return null;
+        const retryRes = await fetch(`${REMOTE_API_BASE}/auth/me`, {
+          headers: { Authorization: `Bearer ${refreshed}`, Accept: 'application/json' },
+        }).catch(() => null);
+        if (retryRes?.ok) {
+          const retryRaw = await retryRes.json().catch(() => null);
+          const retryMe = retryRaw?.data ?? retryRaw;
+          const retryId = retryMe?.accountId ?? retryMe?.id;
+          if (typeof retryId === 'string' && retryId.trim()) {
+            cachedViewerAccountId = retryId.trim();
+          }
+        }
+        return { token: refreshed, accountId: cachedViewerAccountId };
+      }
+      if (res.ok) {
+        const raw = await res.json().catch(() => null);
+        const me = raw?.data ?? raw;
+        const id = me?.accountId ?? me?.id;
+        if (typeof id === 'string' && id.trim()) {
+          cachedViewerAccountId = id.trim();
+        }
+      }
+    } catch {
+      // Bỏ qua lỗi mạng khi tra cứu accountId, vẫn trả token để tạo phiên mới an toàn
+    }
+    return { token, accountId: cachedViewerAccountId };
   }
 
   /**
@@ -613,6 +797,11 @@ class RobotMapService {
     let allZones: ZoneDto[] = [];
     let liveSessionMapId: string | null = null;
     let initialSnapshot: RobotSnapshotSummary | null = null;
+
+    const configuredRobotId = (process.env.EXPO_PUBLIC_ROBOT_ID || '').trim() || apiClient.getRobotId();
+    if (configuredRobotId) {
+      cachedActiveRobotId = configuredRobotId;
+    }
 
     try {
       const [mapsRes, epRes, zonesRes, snapRes] = await Promise.all([
@@ -667,36 +856,33 @@ class RobotMapService {
       }
     } catch {}
 
-    // 2. Chọn map tối ưu nhất từ danh sách maps của BE
+    // 2. Chọn map tối ưu nhất từ danh sách maps của BE (ưu tiên map ACTIVE & map hiện tại của robot)
     if (mapsList.length > 0) {
       availableMaps = mapsList;
-      const endpointCountByMap = new Map<string, number>();
-      allEndpoints.forEach((ep) => {
-        if (ep.mapId) {
-          endpointCountByMap.set(ep.mapId, (endpointCountByMap.get(ep.mapId) || 0) + 1);
-        }
+      activeMap = selectBestHospitalMap({
+        maps: mapsList,
+        endpoints: allEndpoints,
+        preferredMapId,
+        liveSessionMapId,
+        robotCurrentMapId: initialSnapshot?.currentMapId,
+        poseMapId: initialSnapshot?.isPoseLive ? initialSnapshot?.pose?.mapId : null,
       });
+    }
 
-      const byPreferred = preferredMapId
-        ? mapsList.find((m) => m.mapId === preferredMapId)
-        : null;
-      const byLiveSession =
-        liveSessionMapId && (endpointCountByMap.get(liveSessionMapId) || 0) > 0
-          ? mapsList.find((m) => m.mapId === liveSessionMapId)
-          : null;
-
-      // Ưu tiên map có nhiều endpoints đã cấu hình nhất (vd: 'map mới nhất' bdf6503a với 11 endpoints bệnh viện)
-      const sortedByEndpoints = [...mapsList].sort(
-        (a, b) =>
-          (endpointCountByMap.get(b.mapId) || 0) - (endpointCountByMap.get(a.mapId) || 0)
-      );
-
-      activeMap =
-        byPreferred ||
-        byLiveSession ||
-        sortedByEndpoints[0] ||
-        mapsList[0] ||
-        DEFAULT_HOSPITAL_MAP;
+    const isDefaultHospitalMap = activeMap.mapId === DEFAULT_HOSPITAL_MAP.mapId;
+    if (!isDefaultHospitalMap) {
+      metadata = {
+        map_id: activeMap.mapId,
+        frame_id: 'map',
+        resolution_m_per_pixel: activeMap.resolutionMPerPixel || 0.025,
+        width_m: activeMap.widthM,
+        height_m: activeMap.heightM,
+        origin_x_m: activeMap.originXM ?? 0,
+        origin_y_m: activeMap.originYM ?? 0,
+        origin_yaw_rad: activeMap.originYawRad ?? 0,
+      };
+      zones = [];
+      endpoints = [];
     }
 
     // 3. Lấy metadata của ảnh map đã chọn
@@ -720,7 +906,7 @@ class RobotMapService {
     // 5. Lọc danh sách endpoints thuộc map đã chọn (giữ nguyên tên và mã endpoint từ API)
     if (allEndpoints.length > 0) {
       const filtered = allEndpoints.filter((e: any) => e.mapId === activeMap.mapId);
-      if (filtered.length > 0) {
+      if (filtered.length > 0 || !isDefaultHospitalMap) {
         endpoints = filtered.map((ep: any) => ({
           ...ep,
           endpointName: (ep.endpointName || ep.endpointCode || '').trim(),
@@ -786,20 +972,19 @@ class RobotMapService {
   }
 
   /**
-   * Tải snapshot, vị trí thời gian thực và chỉ dẫn điều hướng (chỉ gọi navigation-guidance khi đang có hoạt động)
+   * Nhận diện ID robot theo cấu hình (chỉ khớp đúng robotCode/robotId, tuyệt đối không fallback sang robot đầu tiên list[0])
    */
-  public async loadRobotSnapshot(options?: {
-    includeGuidance?: boolean;
-  }): Promise<RobotSnapshotSummary> {
-    const token = await this.getViewerToken();
-    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
-
-    // 1. Nhận diện ID robot theo cấu hình (chỉ lookup /robots tối đa 1 lần hoặc sau cooldown)
-    const configuredRobotId = (process.env.EXPO_PUBLIC_ROBOT_ID || '').trim();
+  public async resolveActiveRobotId(existingToken?: string | null): Promise<string> {
+    const configuredRobotId = (process.env.EXPO_PUBLIC_ROBOT_ID || '').trim() || apiClient.getRobotId();
     if (configuredRobotId) {
       cachedActiveRobotId = configuredRobotId;
       hasResolvedRobotId = true;
-    } else if (!hasResolvedRobotId && Date.now() >= robotLookupCooldownUntil) {
+      return cachedActiveRobotId;
+    }
+
+    if (!hasResolvedRobotId && Date.now() >= robotLookupCooldownUntil) {
+      const token = existingToken !== undefined ? existingToken : await this.getViewerToken();
+      const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
       try {
         const robotsRes = await fetch(`${REMOTE_API_BASE}/robots`, { headers });
         if (robotsRes.ok) {
@@ -809,9 +994,8 @@ class RobotMapService {
             const matching = list.find(
               (r: any) => r.robotCode === DEFAULT_ROBOT_CODE || r.robotId === cachedActiveRobotId
             );
-            const selected = matching || list[0];
-            if (selected?.robotId) {
-              cachedActiveRobotId = selected.robotId;
+            if (matching?.robotId) {
+              cachedActiveRobotId = matching.robotId;
             }
           }
           hasResolvedRobotId = true;
@@ -823,15 +1007,119 @@ class RobotMapService {
       }
     }
 
+    return cachedActiveRobotId;
+  }
+
+  public getCachedActiveRobotId(): string {
+    return (process.env.EXPO_PUBLIC_ROBOT_ID || '').trim() || apiClient.getRobotId() || cachedActiveRobotId;
+  }
+
+  public async invalidateViewerTokenIfUnauthorized(): Promise<void> {
+    cachedViewerToken = null;
+    cachedViewerAccountId = null;
+    tokenExpiresAt = 0;
+  }
+
+  /**
+   * Tải độc lập chỉ dẫn điều hướng GET /api/v1/robots/{id}/navigation-guidance
+   * để không làm nghẽn luồng cập nhật vị trí robot.
+   */
+  public async fetchNavigationGuidance(
+    robotId?: string | null,
+    fallbackPlan?: any,
+    signal?: AbortSignal,
+  ): Promise<{
+    navigationPlan: MapPlanPoint[] | null;
+    planEndpointId: string | null;
+    planEndpointName: string | null;
+    backendGuidance: NavigationGuidanceResult | null;
+  } | null> {
+    const targetId = (robotId || this.getCachedActiveRobotId()).trim();
+    if (!targetId) return null;
+    const token = await this.getViewerToken();
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+    const guidRes = await fetch(
+      `${REMOTE_API_BASE}/robots/${encodeURIComponent(targetId)}/navigation-guidance`,
+      { headers, signal }
+    ).catch(() => null);
+    if (!guidRes) return null;
+    if (guidRes.status === 401) {
+      await this.invalidateViewerTokenIfUnauthorized();
+      return null;
+    }
+    if (!guidRes.ok) return null;
+    recordServerTimeFromHeaders(guidRes.headers);
+    const guidData = await guidRes.json().catch(() => null);
+    if (!guidData) return null;
+    return buildNavigationGuidanceFromRaw(fallbackPlan, guidData);
+  }
+
+  /**
+   * Tải riêng snapshot vị trí & trạng thái (không chờ /navigation-guidance).
+   */
+  public async loadRobotSnapshotOnly(options?: {
+    robotId?: string | null;
+    signal?: AbortSignal;
+  }): Promise<RobotSnapshotSummary> {
+    const token = await this.getViewerToken();
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+    const targetId =
+      (options?.robotId || '').trim() || (await this.resolveActiveRobotId(token));
+
+    try {
+      const snapRes = await fetch(`${REMOTE_API_BASE}/robots/${encodeURIComponent(targetId)}/snapshot`, {
+        headers,
+        signal: options?.signal,
+      });
+
+      if (snapRes.status === 401) {
+        await this.invalidateViewerTokenIfUnauthorized();
+      }
+
+      if (snapRes.ok) {
+        recordServerTimeFromHeaders(snapRes.headers);
+        const snapshot = await snapRes.json();
+        return buildSnapshotSummary(snapshot, null);
+      }
+    } catch {}
+
+    return {
+      robotId: null,
+      robotName: null,
+      pose: null,
+      isPoseLive: false,
+      status: 'IDLE',
+      batteryRaw: 7850,
+      mqttConnected: false,
+      navigationPlan: null,
+      backendGuidance: null,
+      activeJobId: null,
+      selectedJobStepId: null,
+      selectedStepType: null,
+      selectedStepCode: null,
+      dispatchReady: false,
+      snapshotReachable: false,
+    };
+  }
+
+  /**
+   * Tải snapshot, vị trí thời gian thực và chỉ dẫn điều hướng (chỉ gọi navigation-guidance khi đang có hoạt động)
+   */
+  public async loadRobotSnapshot(options?: {
+    includeGuidance?: boolean;
+  }): Promise<RobotSnapshotSummary> {
+    const token = await this.getViewerToken();
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+    const targetId = await this.resolveActiveRobotId(token);
+
     // 2. Lấy snapshot trước; chỉ gọi navigation-guidance khi robot không IDLE hoặc đang có job/plan
     try {
-      const snapRes = await fetch(`${REMOTE_API_BASE}/robots/${cachedActiveRobotId}/snapshot`, {
+      const snapRes = await fetch(`${REMOTE_API_BASE}/robots/${encodeURIComponent(targetId)}/snapshot`, {
         headers,
       });
 
       if (snapRes.status === 401) {
-        cachedViewerToken = null;
-        tokenExpiresAt = 0;
+        await this.invalidateViewerTokenIfUnauthorized();
       }
 
       if (snapRes.ok) {
@@ -848,7 +1136,7 @@ class RobotMapService {
         let guidData: any = null;
         if (shouldFetchGuidance) {
           const guidRes = await fetch(
-            `${REMOTE_API_BASE}/robots/${cachedActiveRobotId}/navigation-guidance`,
+            `${REMOTE_API_BASE}/robots/${encodeURIComponent(targetId)}/navigation-guidance`,
             { headers }
           ).catch(() => null);
           guidData = guidRes?.ok ? await guidRes.json().catch(() => null) : null;
@@ -878,6 +1166,103 @@ class RobotMapService {
     };
   }
 
+  private async parseCameraPreviewResponse(
+    res: Response,
+    expectedStepId: string | null
+  ): Promise<JobCameraPreviewFrame> {
+    recordServerTimeFromHeaders(res.headers);
+
+    if (res.status === 200) {
+      const contentType = (
+        res.headers.get('Content-Type') ??
+        res.headers.get('content-type') ??
+        ''
+      ).toLowerCase();
+      if (
+        contentType &&
+        !contentType.includes('image/jpeg') &&
+        !contentType.includes('image/jpg')
+      ) {
+        return {
+          status: 200,
+          dataUri: null,
+          capturedAt: null,
+          revision: null,
+          authJobStepId: null,
+          receivedAtMs: getServerNowMs(),
+          errorMessage: 'Định dạng phản hồi camera không phải JPEG.',
+        };
+      }
+      const buffer = await res.arrayBuffer();
+      const bytes = new Uint8Array(buffer);
+      const hasJpegMagic =
+        bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+      if (!hasJpegMagic) {
+        return {
+          status: 200,
+          dataUri: null,
+          capturedAt: null,
+          revision: null,
+          authJobStepId: null,
+          receivedAtMs: getServerNowMs(),
+          errorMessage: 'Khung hình JPEG không hợp lệ.',
+        };
+      }
+      const responseStepId =
+        res.headers.get('X-Auth-Job-Step-Id') || res.headers.get('x-auth-job-step-id');
+      if (
+        expectedStepId &&
+        responseStepId &&
+        expectedStepId.toLowerCase() !== responseStepId.toLowerCase()
+      ) {
+        return {
+          status: 204,
+          dataUri: null,
+          capturedAt: null,
+          revision: null,
+          authJobStepId: responseStepId,
+          receivedAtMs: getServerNowMs(),
+          errorMessage: 'Khung hình camera không khớp bước xác thực hiện tại.',
+        };
+      }
+      const b64 = arrayBufferToBase64(buffer);
+      return {
+        status: 200,
+        dataUri: b64 ? `data:image/jpeg;base64,${b64}` : null,
+        capturedAt: res.headers.get('X-Captured-At') || res.headers.get('x-captured-at'),
+        revision: res.headers.get('X-Frame-Revision') || res.headers.get('x-frame-revision'),
+        authJobStepId: responseStepId,
+        receivedAtMs: getServerNowMs(),
+      };
+    }
+
+    if (res.status === 204) {
+      return {
+        status: 204,
+        dataUri: null,
+        capturedAt: null,
+        revision: null,
+        authJobStepId: null,
+        receivedAtMs: getServerNowMs(),
+        errorMessage: 'Đang chờ khung hình camera mới từ robot...',
+      };
+    }
+
+    const text = await res.text().catch(() => '');
+    return {
+      status: res.status,
+      dataUri: null,
+      capturedAt: null,
+      revision: null,
+      authJobStepId: null,
+      receivedAtMs: getServerNowMs(),
+      errorMessage:
+        res.status === 404
+          ? 'Server chưa bật luồng /camera-preview.jpg cho Job giao nhận (HTTP 404).'
+          : text || `HTTP ${res.status}`,
+    };
+  }
+
   /**
    * Lấy khung hình camera mới nhất của robot từ server: GET /api/v1/jobs/{jobId}/camera-preview.jpg
    */
@@ -904,86 +1289,20 @@ class RobotMapService {
         }
       );
 
-      recordServerTimeFromHeaders(res.headers);
-
       if (res.status === 401) {
         cachedViewerToken = null;
+        cachedViewerAccountId = null;
         tokenExpiresAt = 0;
       }
 
-      if (res.status === 200) {
-        const contentType = (
-          res.headers.get('Content-Type') ??
-          res.headers.get('content-type') ??
-          ''
-        ).toLowerCase();
-        if (
-          contentType &&
-          !contentType.includes('image/jpeg') &&
-          !contentType.includes('image/jpg')
-        ) {
-          return {
-            status: 200,
-            dataUri: null,
-            capturedAt: null,
-            revision: null,
-            receivedAtMs: getServerNowMs(),
-            errorMessage: 'Định dạng phản hồi camera không phải JPEG.',
-          };
-        }
-        const buffer = await res.arrayBuffer();
-        const bytes = new Uint8Array(buffer);
-        const hasJpegMagic =
-          bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-        if (!hasJpegMagic) {
-          return {
-            status: 200,
-            dataUri: null,
-            capturedAt: null,
-            revision: null,
-            receivedAtMs: getServerNowMs(),
-            errorMessage: 'Khung hình JPEG không hợp lệ.',
-          };
-        }
-        const b64 = arrayBufferToBase64(buffer);
-        return {
-          status: 200,
-          dataUri: b64 ? `data:image/jpeg;base64,${b64}` : null,
-          capturedAt: res.headers.get('X-Captured-At') || res.headers.get('x-captured-at'),
-          revision: res.headers.get('X-Frame-Revision') || res.headers.get('x-frame-revision'),
-          receivedAtMs: getServerNowMs(),
-        };
-      }
-
-      if (res.status === 204) {
-        return {
-          status: 204,
-          dataUri: null,
-          capturedAt: null,
-          revision: null,
-          receivedAtMs: getServerNowMs(),
-          errorMessage: 'Đang chờ khung hình camera mới từ máy chủ...',
-        };
-      }
-
-      const text = await res.text().catch(() => '');
-      return {
-        status: res.status,
-        dataUri: null,
-        capturedAt: null,
-        revision: null,
-        receivedAtMs: getServerNowMs(),
-        errorMessage:
-          res.status === 404
-            ? 'Server chưa bật luồng /camera-preview.jpg cho Job giao nhận (HTTP 404).'
-            : text || `HTTP ${res.status}`,
-      };
+      return await this.parseCameraPreviewResponse(res, null);
     } catch (err: unknown) {
       return {
         status: 0,
         dataUri: null,
         capturedAt: null,
         revision: null,
+        authJobStepId: null,
         receivedAtMs: getServerNowMs(),
         errorMessage: err instanceof Error ? err.message : 'Lỗi kết nối camera server.',
       };
@@ -1013,6 +1332,7 @@ class RobotMapService {
       recordServerTimeFromHeaders(res.headers);
       if (res.status === 401) {
         cachedViewerToken = null;
+        cachedViewerAccountId = null;
         tokenExpiresAt = 0;
       }
       if (!res.ok) return null;
