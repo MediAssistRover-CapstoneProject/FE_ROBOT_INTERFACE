@@ -12,6 +12,7 @@ export interface RobotFaceViewProps {
   expression: RobotFaceExpression;
   activeVoice: ActiveVoiceInteractionSummary | null;
   mqttConnected?: boolean;
+  allowOpenMap?: boolean;
   onOpenMap: () => void;
 }
 
@@ -29,6 +30,7 @@ export function RobotFaceView({
   expression,
   activeVoice,
   mqttConnected = true,
+  allowOpenMap = activeVoice === null,
   onOpenMap,
 }: RobotFaceViewProps) {
   const blinkAnim = useRef(new Animated.Value(1)).current;
@@ -143,19 +145,21 @@ export function RobotFaceView({
             <AppText style={styles.statusText}>{statusMeta.label}</AppText>
           </View>
 
-          <Pressable
-            onPress={onOpenMap}
-            testID="robot-face-open-map-btn"
-            accessibilityRole="button"
-            accessibilityLabel="Xem bản đồ bệnh viện"
-            style={({ pressed }) => [
-              styles.mapButton,
-              pressed && styles.mapButtonPressed,
-            ]}
-          >
-            <Ionicons name="map-outline" size={18} color="#FFFFFF" />
-            <AppText style={styles.mapButtonText}>Xem bản đồ</AppText>
-          </Pressable>
+          {allowOpenMap ? (
+            <Pressable
+              onPress={onOpenMap}
+              testID="robot-face-open-map-btn"
+              accessibilityRole="button"
+              accessibilityLabel="Xem bản đồ bệnh viện"
+              style={({ pressed }) => [
+                styles.mapButton,
+                pressed && styles.mapButtonPressed,
+              ]}
+            >
+              <Ionicons name="map-outline" size={18} color="#FFFFFF" />
+              <AppText style={styles.mapButtonText}>Xem bản đồ</AppText>
+            </Pressable>
+          ) : null}
         </View>
 
         {/* Cụm mắt & miệng biểu cảm ở chính giữa màn hình robot */}

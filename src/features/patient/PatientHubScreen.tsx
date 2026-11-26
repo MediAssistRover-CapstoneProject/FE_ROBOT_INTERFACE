@@ -17,6 +17,7 @@ import { DraggableSosButton } from '../../components/DraggableSosButton';
 import { QrStaffCameraOverlay } from '../../components/QrStaffCameraOverlay';
 import { RobotFaceView } from './components/RobotFaceView';
 import {
+  buildNavigationLegKey,
   isNavigationGuidanceActive,
   resolveRobotDisplayMode,
   resolveRobotFaceExpression,
@@ -132,7 +133,32 @@ export function PatientHubScreen({ route, navigation }: Props) {
   const [planEndpointId, setPlanEndpointId] = useState<string | null>(null);
   const [planEndpointName, setPlanEndpointName] = useState<string | null>(null);
   const [backendGuidance, setBackendGuidance] = useState<NavigationGuidanceResult | null>(null);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [selectedJobStepId, setSelectedJobStepId] = useState<string | null>(null);
   const [selectedStepType, setSelectedStepType] = useState<string | null>(null);
+  const [robotStatus, setRobotStatus] = useState<string>('IDLE');
+  const [arrivedLegKey, setArrivedLegKey] = useState<string | null>(null);
+  const arrivedLegKeyRef = useRef<string | null>(null);
+  const guidanceReqSeqRef = useRef<number>(0);
+  const activeNavStepRef = useRef<{
+    activeJobId: string | null;
+    selectedJobStepId: string | null;
+    selectedStepType: string | null;
+    robotStatus: string;
+    legKey: string | null;
+  }>({
+    activeJobId: null,
+    selectedJobStepId: null,
+    selectedStepType: null,
+    robotStatus: 'IDLE',
+    legKey: null,
+  });
+  const liveNavPlanRef = useRef<MapPlanPoint[] | null>(null);
+  liveNavPlanRef.current = liveNavPlan;
+  const planEndpointIdRef = useRef<string | null>(null);
+  planEndpointIdRef.current = planEndpointId;
+  const planEndpointNameRef = useRef<string | null>(null);
+  planEndpointNameRef.current = planEndpointName;
 
   // 3b. Giao diện khuôn mặt robot khi giao tiếp cơ bản / nhàn rỗi (ẩn ngay khi vào luồng chỉ đường)
   const [activeVoice, setActiveVoice] = useState<ActiveVoiceInteractionSummary | null>(null);
@@ -325,26 +351,240 @@ export function PatientHubScreen({ route, navigation }: Props) {
         }
       }
 
-      setSelectedStepType(snap.selectedStepType ?? null);
-      if (snap.snapshotReachable) {
-        setMqttConnected(Boolean(snap.mqttConnected));
+      if (snap.snapshotReachable === false) {
+        setIsPoseLive(false);
+        return;
       }
 
-      if (snap.navigationPlan && snap.navigationPlan.length >= 2) {
-        setLiveNavPlan(snap.navigationPlan);
-        setPlanEndpointId(snap.planEndpointId ?? null);
-        setPlanEndpointName(snap.planEndpointName ?? null);
-      } else {
+      const nextJobId = snap.activeJobId ?? null;
+      const nextStepId = snap.selectedJobStepId ?? null;
+      const nextStepType = snap.selectedStepType ?? null;
+      const nextStepTypeUpper =
+        typeof nextStepType === 'string' && nextStepType.trim()
+          ? nextStepType.trim().toUpperCase()
+          : null;
+      const nextRobotStatus = snap.status || 'IDLE';
+      const nextStatusUpper = nextRobotStatus.trim().toUpperCase();
+
+      const prevStep = activeNavStepRef.current;
+      const prevStepTypeUpper =
+        typeof prevStep.selectedStepType === 'string' && prevStep.selectedStepType.trim()
+          ? prevStep.selectedStepType.trim().toUpperCase()
+          : null;
+      const wasMoveStep = prevStepTypeUpper === 'MOVE';
+      const isMoveStep = nextStepTypeUpper === 'MOVE';
+      const isNonMoveJobStep = nextStepTypeUpper !== null && !isMoveStep;
+
+      setActiveJobId(nextJobId);
+      setSelectedJobStepId(nextStepId);
+      setSelectedStepType(nextStepType);
+      setRobotStatus(nextRobotStatus);
+      setMqttConnected(Boolean(snap.mqttConnected));
+
+      const clearNavigationDisplayState = () => {
+        guidanceReqSeqRef.current += 1;
         setLiveNavPlan(null);
         setPlanEndpointId(null);
         setPlanEndpointName(null);
+        setBackendGuidance(null);
+      };
+
+      let resolvedLegKey: string | null = null;
+      let snapArrived = false;
+
+      if (isMoveStep) {
+        const startedNewMoveStep =
+          !wasMoveStep ||
+          (nextJobId ?? '') !== (prevStep.activeJobId ?? '') ||
+          (nextStepId ?? '') !== (prevStep.selectedJobStepId ?? '');
+
+        resolvedLegKey = buildNavigationLegKey({
+          activeJobId: nextJobId,
+          selectedJobStepId: nextStepId,
+          selectedStepType: nextStepType,
+          planEndpointId: snap.planEndpointId ?? (!startedNewMoveStep ? planEndpointIdRef.current : null),
+          planEndpointName:
+            snap.planEndpointName ?? (!startedNewMoveStep ? planEndpointNameRef.current : null),
+          plannedPath:
+            snap.navigationPlan && snap.navigationPlan.length >= 2
+              ? snap.navigationPlan
+              : !startedNewMoveStep
+                ? liveNavPlanRef.current
+                : null,
+        });
+
+        if (startedNewMoveStep) {
+          arrivedLegKeyRef.current = null;
+          setArrivedLegKey(null);
+          guidanceReqSeqRef.current += 1;
+
+          if (snap.backendGuidance?.state === 'ARRIVED') {
+            snapArrived = true;
+            const latchKey = resolvedLegKey ?? '__ARRIVED__';
+            arrivedLegKeyRef.current = latchKey;
+            setArrivedLegKey(latchKey);
+            clearNavigationDisplayState();
+          } else {
+            if (snap.navigationPlan && snap.navigationPlan.length >= 2) {
+              setLiveNavPlan(snap.navigationPlan);
+              setPlanEndpointId(snap.planEndpointId ?? null);
+              setPlanEndpointName(snap.planEndpointName ?? null);
+            } else {
+              setLiveNavPlan(null);
+              setPlanEndpointId(null);
+              setPlanEndpointName(null);
+            }
+            if (
+              snap.backendGuidance &&
+              snap.backendGuidance.state !== 'IDLE' &&
+              snap.backendGuidance.state !== 'STOPPED'
+            ) {
+              setBackendGuidance(snap.backendGuidance);
+            } else {
+              setBackendGuidance(null);
+            }
+          }
+        } else if (
+          snap.backendGuidance?.state === 'ARRIVED' ||
+          (resolvedLegKey && arrivedLegKeyRef.current === resolvedLegKey)
+        ) {
+          snapArrived = true;
+          const latchKey = resolvedLegKey ?? arrivedLegKeyRef.current ?? '__ARRIVED__';
+          if (arrivedLegKeyRef.current !== latchKey) {
+            arrivedLegKeyRef.current = latchKey;
+            setArrivedLegKey(latchKey);
+          }
+          clearNavigationDisplayState();
+        } else {
+          // Cùng bước MOVE chưa đến nơi: chỉ cập nhật thêm, KHÔNG xóa plan/guidance nếu gói SSE robot-state bỏ trống.
+          if (snap.navigationPlan && snap.navigationPlan.length >= 2) {
+            setLiveNavPlan(snap.navigationPlan);
+            setPlanEndpointId(snap.planEndpointId ?? null);
+            setPlanEndpointName(snap.planEndpointName ?? null);
+          }
+          if (
+            snap.backendGuidance &&
+            snap.backendGuidance.state !== 'IDLE' &&
+            snap.backendGuidance.state !== 'STOPPED'
+          ) {
+            setBackendGuidance(snap.backendGuidance);
+          }
+        }
+      } else if (isNonMoveJobStep) {
+        if (wasMoveStep) {
+          const latchKey = prevStep.legKey ?? '__LEFT_MOVE__';
+          arrivedLegKeyRef.current = latchKey;
+          setArrivedLegKey(latchKey);
+        }
+        snapArrived = true;
+        clearNavigationDisplayState();
+      } else if (nextStatusUpper === 'IDLE' || nextStatusUpper === 'OFFLINE') {
+        if (wasMoveStep) {
+          const latchKey = prevStep.legKey ?? '__LEFT_MOVE__';
+          arrivedLegKeyRef.current = latchKey;
+          setArrivedLegKey(latchKey);
+        } else if (
+          arrivedLegKeyRef.current !== null &&
+          (!snap.navigationPlan || snap.navigationPlan.length < 2) &&
+          !snap.backendGuidance
+        ) {
+          // Backend đã sạch lộ trình & về IDLE/OFFLINE -> mở khóa sẵn sàng cho chuyến sau
+          arrivedLegKeyRef.current = null;
+          setArrivedLegKey(null);
+        }
+        snapArrived = true;
+        clearNavigationDisplayState();
+      } else {
+        // Điều hướng độc lập không qua job step (selectedStepType === null, status !== IDLE/OFFLINE)
+        resolvedLegKey = buildNavigationLegKey({
+          activeJobId: nextJobId,
+          selectedJobStepId: nextStepId,
+          selectedStepType: null,
+          planEndpointId: snap.planEndpointId,
+          planEndpointName: snap.planEndpointName,
+          plannedPath: snap.navigationPlan,
+        });
+
+        let computedRemainingCm: number | null =
+          typeof snap.backendGuidance?.remainingCm === 'number'
+            ? snap.backendGuidance.remainingCm
+            : null;
+        if (
+          computedRemainingCm === null &&
+          snap.navigationPlan &&
+          snap.navigationPlan.length >= 2 &&
+          snap.pose
+        ) {
+          const quickGuidance = computeGuidance({
+            planPoints: snap.navigationPlan,
+            robotPose: snap.pose,
+            destinationName: snap.planEndpointName || 'Điểm đến',
+            speedMps: 0.25,
+            preferCm: true,
+          });
+          if (typeof quickGuidance.remainingCm === 'number') {
+            computedRemainingCm = quickGuidance.remainingCm;
+          }
+        }
+
+        if (wasMoveStep) {
+          const latchKey = resolvedLegKey ?? prevStep.legKey ?? '__LEFT_MOVE__';
+          arrivedLegKeyRef.current = latchKey;
+          setArrivedLegKey(latchKey);
+          snapArrived = true;
+          clearNavigationDisplayState();
+        } else if (arrivedLegKeyRef.current !== null) {
+          const sameLeg = Boolean(resolvedLegKey && arrivedLegKeyRef.current === resolvedLegKey);
+          const startedFarRoute =
+            typeof computedRemainingCm === 'number' && computedRemainingCm > 35;
+          const switchedToDistinctFarRoute =
+            Boolean(resolvedLegKey && arrivedLegKeyRef.current !== resolvedLegKey) &&
+            !arrivedLegKeyRef.current.startsWith('JOB_') &&
+            (computedRemainingCm === null || computedRemainingCm > 35);
+
+          if ((sameLeg && startedFarRoute) || (!sameLeg && (startedFarRoute || switchedToDistinctFarRoute))) {
+            arrivedLegKeyRef.current = null;
+            setArrivedLegKey(null);
+          }
+        }
+
+        if (arrivedLegKeyRef.current !== null) {
+          snapArrived = true;
+          clearNavigationDisplayState();
+        } else if (snap.backendGuidance?.state === 'ARRIVED') {
+          snapArrived = true;
+          const latchKey = resolvedLegKey ?? '__ARRIVED__';
+          arrivedLegKeyRef.current = latchKey;
+          setArrivedLegKey(latchKey);
+          clearNavigationDisplayState();
+        } else {
+          if (snap.navigationPlan && snap.navigationPlan.length >= 2) {
+            setLiveNavPlan(snap.navigationPlan);
+            setPlanEndpointId(snap.planEndpointId ?? null);
+            setPlanEndpointName(snap.planEndpointName ?? null);
+            if (
+              snap.backendGuidance &&
+              snap.backendGuidance.state !== 'IDLE' &&
+              snap.backendGuidance.state !== 'STOPPED'
+            ) {
+              setBackendGuidance(snap.backendGuidance);
+            }
+          } else {
+            setLiveNavPlan(null);
+            setPlanEndpointId(null);
+            setPlanEndpointName(null);
+            setBackendGuidance(null);
+          }
+        }
       }
 
-      if (snap.backendGuidance && snap.backendGuidance.state !== 'IDLE') {
-        setBackendGuidance(snap.backendGuidance);
-      } else {
-        setBackendGuidance(null);
-      }
+      activeNavStepRef.current = {
+        activeJobId: nextJobId,
+        selectedJobStepId: nextStepId,
+        selectedStepType: nextStepType,
+        robotStatus: nextRobotStatus,
+        legKey: resolvedLegKey,
+      };
 
       const snapNavigating = isNavigationGuidanceActive({
         hasPlannedPath: Boolean(snap.navigationPlan && snap.navigationPlan.length >= 2),
@@ -352,7 +592,9 @@ export function PatientHubScreen({ route, navigation }: Props) {
           snap.backendGuidance && snap.backendGuidance.state !== 'IDLE'
             ? snap.backendGuidance
             : null,
-        selectedStepType: snap.selectedStepType ?? null,
+        selectedStepType: nextStepType,
+        robotStatus: nextRobotStatus,
+        hasArrivedAtDestination: snapArrived,
       });
       if (snapNavigating) {
         setActiveVoice(null);
@@ -373,17 +615,40 @@ export function PatientHubScreen({ route, navigation }: Props) {
     if (!snap.snapshotReachable || !snap.robotId) return;
     const now = Date.now();
     const hasPlanPoints = Boolean(snap.navigationPlan && snap.navigationPlan.length >= 2);
-    const shouldFetchGuidance = Boolean(
-      snap.activeJobId || hasPlanPoints || snap.status !== 'IDLE',
+    const snapStepTypeUpper =
+      typeof snap.selectedStepType === 'string' && snap.selectedStepType.trim()
+        ? snap.selectedStepType.trim().toUpperCase()
+        : null;
+    const snapStatusUpper = (snap.status || 'IDLE').trim().toUpperCase();
+    const isStandaloneMoving =
+      snapStepTypeUpper === null &&
+      !snap.activeJobId &&
+      snapStatusUpper !== 'IDLE' &&
+      snapStatusUpper !== 'OFFLINE' &&
+      (hasPlanPoints || snapStatusUpper === 'BUSY');
+    const shouldFetchGuidance = snapStepTypeUpper === 'MOVE' || isStandaloneMoving;
+
+    const reqLegKey = buildNavigationLegKey({
+      activeJobId: snap.activeJobId ?? null,
+      selectedJobStepId: snap.selectedJobStepId ?? null,
+      selectedStepType: snap.selectedStepType ?? null,
+      planEndpointId: snap.planEndpointId,
+      planEndpointName: snap.planEndpointName,
+      plannedPath: snap.navigationPlan,
+    });
+    const reqAlreadyLatched = Boolean(
+      reqLegKey && arrivedLegKeyRef.current === reqLegKey,
     );
 
     if (
       shouldFetchGuidance &&
+      !reqAlreadyLatched &&
       !secondaryInFlightRef.current.guidance &&
       now - secondaryFetchedAtRef.current.guidanceAt >= 2_000
     ) {
       secondaryInFlightRef.current.guidance = true;
       secondaryFetchedAtRef.current.guidanceAt = now;
+      const reqSeq = ++guidanceReqSeqRef.current;
       const fallbackPlan = snap.navigationPlan
         ? {
             endpointId: snap.planEndpointId,
@@ -395,12 +660,50 @@ export function PatientHubScreen({ route, navigation }: Props) {
         .fetchNavigationGuidance(snap.robotId, fallbackPlan)
         .then((res) => {
           if (!mountedRef.current || !res) return;
+          if (reqSeq !== guidanceReqSeqRef.current) return;
+
+          const activeStep = activeNavStepRef.current;
+          const activeStepUpper =
+            typeof activeStep.selectedStepType === 'string' && activeStep.selectedStepType.trim()
+              ? activeStep.selectedStepType.trim().toUpperCase()
+              : null;
+          if (activeStepUpper !== null && activeStepUpper !== 'MOVE') return;
+          if (
+            activeStepUpper === null &&
+            ['IDLE', 'OFFLINE'].includes(activeStep.robotStatus.trim().toUpperCase())
+          ) {
+            return;
+          }
+          const currentLeg = activeStep.legKey;
+          if (currentLeg && arrivedLegKeyRef.current === currentLeg) return;
+
+          if (res.backendGuidance?.state === 'ARRIVED') {
+            const latchKey = currentLeg ?? reqLegKey ?? '__ARRIVED__';
+            arrivedLegKeyRef.current = latchKey;
+            setArrivedLegKey(latchKey);
+            guidanceReqSeqRef.current += 1;
+            setLiveNavPlan(null);
+            setPlanEndpointId(null);
+            setPlanEndpointName(null);
+            setBackendGuidance(null);
+            return;
+          }
+
           if (res.navigationPlan && res.navigationPlan.length >= 2) {
             setLiveNavPlan(res.navigationPlan);
             setPlanEndpointId(res.planEndpointId ?? null);
             setPlanEndpointName(res.planEndpointName ?? null);
+          } else if (res.backendGuidance == null) {
+            setLiveNavPlan(null);
+            setPlanEndpointId(null);
+            setPlanEndpointName(null);
           }
-          if (res.backendGuidance && res.backendGuidance.state !== 'IDLE') {
+
+          if (
+            res.backendGuidance &&
+            res.backendGuidance.state !== 'IDLE' &&
+            res.backendGuidance.state !== 'STOPPED'
+          ) {
             setBackendGuidance(res.backendGuidance);
           } else {
             setBackendGuidance(null);
@@ -412,6 +715,10 @@ export function PatientHubScreen({ route, navigation }: Props) {
         });
     }
 
+    const snapArrived = Boolean(
+      (reqLegKey && arrivedLegKeyRef.current === reqLegKey) ||
+        snap.backendGuidance?.state === 'ARRIVED',
+    );
     const snapNavigating = isNavigationGuidanceActive({
       hasPlannedPath: hasPlanPoints,
       guidance:
@@ -419,6 +726,8 @@ export function PatientHubScreen({ route, navigation }: Props) {
           ? snap.backendGuidance
           : null,
       selectedStepType: snap.selectedStepType ?? null,
+      robotStatus: snap.status,
+      hasArrivedAtDestination: snapArrived,
     });
     if (
       !snapNavigating &&
@@ -432,10 +741,10 @@ export function PatientHubScreen({ route, navigation }: Props) {
         .then((voice) => {
           if (!mountedRef.current) return;
           setActiveVoice(voice);
-          if (voice && voice.voiceInteractionId !== lastVoiceInteractionIdRef.current) {
+          if (voice) {
             lastVoiceInteractionIdRef.current = voice.voiceInteractionId;
             setManualMapInIdle(false);
-          } else if (!voice) {
+          } else {
             lastVoiceInteractionIdRef.current = null;
           }
         })
@@ -457,15 +766,16 @@ export function PatientHubScreen({ route, navigation }: Props) {
 
       setPoseEpoch(streamState.poseEpoch);
 
-      if (
-        (streamState.lastEventSource ?? streamState.lastPoseSource) === 'sse-pose' &&
-        snap.pose?.mapId &&
-        currentMapId &&
-        snap.pose.mapId.toLowerCase() === currentMapId.toLowerCase()
-      ) {
-        snapshotMetaRef.current.observedAt = snap.observedAt ?? snapshotMetaRef.current.observedAt;
-        setRobotPose(snap.pose);
-        setIsPoseLive(Boolean(snap.isPoseLive));
+      if ((streamState.lastEventSource ?? streamState.lastPoseSource) === 'sse-pose') {
+        if (
+          snap.pose?.mapId &&
+          currentMapId &&
+          snap.pose.mapId.toLowerCase() === currentMapId.toLowerCase()
+        ) {
+          snapshotMetaRef.current.observedAt = snap.observedAt ?? snapshotMetaRef.current.observedAt;
+          setRobotPose(snap.pose);
+          setIsPoseLive(Boolean(snap.isPoseLive));
+        }
         return;
       }
 
@@ -675,10 +985,53 @@ export function PatientHubScreen({ route, navigation }: Props) {
     });
   }, [backendGuidance, plannedPath, robotPose, activeDestinationLabel]);
 
+  const currentNavLegKey = useMemo(
+    () =>
+      buildNavigationLegKey({
+        activeJobId,
+        selectedJobStepId,
+        selectedStepType,
+        planEndpointId,
+        planEndpointName,
+        plannedPath,
+      }),
+    [
+      activeJobId,
+      selectedJobStepId,
+      selectedStepType,
+      planEndpointId,
+      planEndpointName,
+      plannedPath,
+    ],
+  );
+
+  const hasArrivedAtDestination = Boolean(
+    (currentNavLegKey && arrivedLegKey === currentNavLegKey) ||
+      guidance?.state === 'ARRIVED',
+  );
+
+  useEffect(() => {
+    if (guidance?.state !== 'ARRIVED') {
+      return;
+    }
+    const latchKey = currentNavLegKey ?? '__ARRIVED__';
+    if (arrivedLegKeyRef.current !== latchKey) {
+      arrivedLegKeyRef.current = latchKey;
+      setArrivedLegKey(latchKey);
+    }
+    guidanceReqSeqRef.current += 1;
+    setLiveNavPlan(null);
+    setPlanEndpointId(null);
+    setPlanEndpointName(null);
+    setBackendGuidance(null);
+  }, [currentNavLegKey, guidance?.state]);
+
   const isNavigationActive = isNavigationGuidanceActive({
     hasPlannedPath: Boolean(plannedPath),
     guidance,
     selectedStepType,
+    robotStatus,
+    hasArrivedAtDestination,
   });
 
   useEffect(() => {
@@ -693,6 +1046,10 @@ export function PatientHubScreen({ route, navigation }: Props) {
     hasPlannedPath: Boolean(plannedPath),
     guidance,
     selectedStepType,
+    activeJobId,
+    selectedJobStepId,
+    robotStatus,
+    hasArrivedAtDestination,
     activeVoice,
     manualMapPreference: manualMapInIdle,
   });
@@ -757,7 +1114,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
     [],
   );
 
-  const hasActiveRoute = Boolean(plannedPath || (guidance && guidance.state !== 'IDLE'));
+  const hasActiveRoute = isNavigationActive;
   useEffect(() => {
     if (hasActiveRoute) {
       setInspectedRoomKey(null);
@@ -1084,6 +1441,10 @@ export function PatientHubScreen({ route, navigation }: Props) {
             expression={faceExpression}
             activeVoice={activeVoice}
             mqttConnected={mqttConnected}
+            allowOpenMap={
+              activeVoice === null &&
+              (selectedStepType?.trim().toUpperCase() ?? null) !== 'INTERACT'
+            }
             onOpenMap={() => setManualMapInIdle(true)}
           />
         </View>
@@ -1104,7 +1465,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
         >
           {activeAuthOverlay.method === 'FACE_VERIFICATION' ? (
             <FaceVerificationScreen
-              key={`FACE:${activeAuthOverlay.jobId}:${activeAuthOverlay.authJobStepId ?? ''}:${activeAuthOverlay.sessionId ?? ''}`}
+              key={`FACE:${activeAuthOverlay.jobId}:${activeAuthOverlay.authJobStepId ?? ''}`}
               jobId={activeAuthOverlay.jobId}
               authJobStepId={activeAuthOverlay.authJobStepId}
               sessionId={activeAuthOverlay.sessionId}

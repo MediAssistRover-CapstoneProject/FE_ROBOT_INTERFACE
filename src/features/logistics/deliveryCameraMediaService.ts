@@ -81,11 +81,13 @@ export function isOpenMonitorSessionForRobot(
   if (!OPEN_STATES.has(String(session.state || '').toUpperCase())) {
     return false;
   }
+  let hasValidExpiresAt = false;
   if (session.expiresAt) {
     const expMs = Date.parse(session.expiresAt);
-    if (!Number.isFinite(expMs) || expMs <= nowMs) {
+    if (!Number.isFinite(expMs) || expMs <= nowMs + 15_000) {
       return false;
     }
+    hasValidExpiresAt = true;
   }
   if (session.deviceSeenAt) {
     const seenMs = Date.parse(session.deviceSeenAt);
@@ -93,7 +95,7 @@ export function isOpenMonitorSessionForRobot(
       return false;
     }
   }
-  if (session.createdAt) {
+  if (!hasValidExpiresAt && session.createdAt) {
     const createdMs = Date.parse(session.createdAt);
     if (Number.isFinite(createdMs) && nowMs - createdMs > MAX_REUSABLE_SESSION_AGE_MS) {
       return false;

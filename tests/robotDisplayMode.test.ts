@@ -1,12 +1,25 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('expo-constants', () => ({
+  default: {
+    expoConfig: {
+      hostUri: '127.0.0.1:8081',
+    },
+  },
+}));
+
 import {
   VOICE_SPEAKING_WINDOW_MS,
+  buildNavigationLegKey,
   isNavigationGuidanceActive,
   resolveRobotDisplayMode,
   resolveRobotFaceExpression,
 } from '../src/features/patient/robotDisplayMode';
 import type { NavigationGuidanceResult } from '../src/features/navigation/navigationGuidance';
-import type { ActiveVoiceInteractionSummary } from '../src/services/api/robotMapService';
+import {
+  buildNavigationGuidanceFromRaw,
+  type ActiveVoiceInteractionSummary,
+} from '../src/services/api/robotMapService';
 
 const SAMPLE_VOICE: ActiveVoiceInteractionSummary = {
   voiceInteractionId: '11111111-1111-4111-8111-111111111111',
@@ -45,7 +58,21 @@ describe('robotDisplayMode', () => {
       }),
     ).toBe('robot_face');
 
-    // Manual map toggle works only while idle/chatting
+    // Manual map toggle works ONLY when truly idle (no active voice conversation or INTERACT step)
+    expect(
+      resolveRobotDisplayMode({
+        hasAuthOverlay: false,
+        hasPlannedPath: false,
+        guidance: null,
+        selectedStepType: null,
+        activeVoice: null,
+        manualMapPreference: true,
+      }),
+    ).toBe('idle_map');
+  });
+
+  it('locks strictly to robot_face during active voice conversation or INTERACT step (even with manualMapPreference or stale path)', () => {
+    // Active voice conversation ignores manualMapPreference
     expect(
       resolveRobotDisplayMode({
         hasAuthOverlay: false,
@@ -55,7 +82,24 @@ describe('robotDisplayMode', () => {
         activeVoice: SAMPLE_VOICE,
         manualMapPreference: true,
       }),
-    ).toBe('idle_map');
+    ).toBe('robot_face');
+
+    // INTERACT step (e.g., ANNOUNCE_INVITATION or ANNOUNCE_ARRIVAL) locks robot_face even if stale path remains
+    expect(
+      resolveRobotDisplayMode({
+        hasAuthOverlay: false,
+        hasPlannedPath: true,
+        guidance: {
+          state: 'TRACKING',
+          direction: 'STRAIGHT',
+          primaryText: 'Đi thẳng',
+          secondaryText: 'Phòng 01',
+        },
+        selectedStepType: 'INTERACT',
+        activeVoice: null,
+        manualMapPreference: true,
+      }),
+    ).toBe('robot_face');
   });
 
   it('strictly prioritizes navigation_map over robot_face when guidance / turn-by-turn left-right cues or MOVE step start', () => {
@@ -116,12 +160,36 @@ describe('robotDisplayMode', () => {
     expect(
       resolveRobotDisplayMode({
         hasAuthOverlay: false,
-        hasPlannedPath: false,
+        hasPlannedPath: true,
         guidance: { state: 'ARRIVED', primaryText: 'Đã đến', secondaryText: '' },
-        selectedStepType: null,
+        selectedStepType: 'MOVE',
         activeVoice: null,
       }),
-    ).toBe('navigation_map');
+    ).toBe('robot_face');
+
+    // SLAM pose jittering around destination stays latched on robot_face once arrived
+    expect(
+      resolveRobotDisplayMode({
+        hasAuthOverlay: false,
+        hasPlannedPath: true,
+        guidance: rightTurnGuidance,
+        selectedStepType: 'MOVE',
+        hasArrivedAtDestination: true,
+        activeVoice: null,
+      }),
+    ).toBe('robot_face');
+
+    // Transitioning out of MOVE to INTERACT / IDLE returns deterministically to robot_face even with stale path
+    expect(
+      resolveRobotDisplayMode({
+        hasAuthOverlay: false,
+        hasPlannedPath: true,
+        guidance: rightTurnGuidance,
+        selectedStepType: null,
+        robotStatus: 'IDLE',
+        activeVoice: null,
+      }),
+    ).toBe('robot_face');
 
     expect(
       resolveRobotDisplayMode({
@@ -132,6 +200,75 @@ describe('robotDisplayMode', () => {
         activeVoice: SAMPLE_VOICE,
       }),
     ).toBe('navigation_map');
+  });
+
+  it('builds stable leg keys and prevents stale fallback plan revival when guidance is IDLE', () => {
+    const legWithoutPlan = buildNavigationLegKey({
+      activeJobId: 'job-1',
+      selectedJobStepId: 'step-move-1',
+      selectedStepType: 'MOVE',
+      plannedPath: null,
+    });
+    const legWithPlan = buildNavigationLegKey({
+      activeJobId: 'job-1',
+      selectedJobStepId: 'step-move-1',
+      selectedStepType: 'MOVE',
+      plannedPath: [
+        { xM: 0, yM: 0 },
+        { xM: 1, yM: 2 },
+      ],
+    });
+    expect(legWithoutPlan).toBe(legWithPlan);
+    expect(
+      buildNavigationLegKey({
+        activeJobId: 'job-1',
+        selectedJobStepId: 'step-interact-2',
+        selectedStepType: 'INTERACT',
+        plannedPath: [
+          { xM: 0, yM: 0 },
+          { xM: 1, yM: 2 },
+        ],
+      }),
+    ).toBeNull();
+
+    const staleFallbackPlan = {
+      endpointId: 'ep-1',
+      endpointName: 'Phòng 01',
+      points: [
+        { xM: 0, yM: 0 },
+        { xM: 2, yM: 0 },
+      ],
+    };
+
+    const idleGuidanceResult = buildNavigationGuidanceFromRaw(staleFallbackPlan, {
+      state: 'IDLE',
+      plan: null,
+    });
+    expect(idleGuidanceResult).toEqual({
+      navigationPlan: null,
+      planEndpointId: null,
+      planEndpointName: null,
+      backendGuidance: null,
+    });
+
+    const stoppedGuidanceResult = buildNavigationGuidanceFromRaw(staleFallbackPlan, {
+      state: 'STOPPED',
+    });
+    expect(stoppedGuidanceResult).toEqual({
+      navigationPlan: null,
+      planEndpointId: null,
+      planEndpointName: null,
+      backendGuidance: null,
+    });
+
+    const activeGuidanceResult = buildNavigationGuidanceFromRaw(staleFallbackPlan, {
+      state: 'TRACKING',
+      direction: 'STRAIGHT',
+      remainingCm: 150,
+      text: 'Đi thẳng 1,5 m',
+    });
+    expect(activeGuidanceResult.navigationPlan).toHaveLength(2);
+    expect(activeGuidanceResult.backendGuidance?.state).toBe('TRACKING');
   });
 
   it('gives auth_overlay highest precedence over both navigation_map and robot_face', () => {

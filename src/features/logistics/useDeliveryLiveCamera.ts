@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { generateUuid } from '../../services/api/config';
 import { robotMapService } from '../../services/api/robotMapService';
 import { getServerNowMs } from '../../services/api/serverClock';
 import {
@@ -15,6 +16,9 @@ import { buildDeliveryCameraWebViewHtml } from './liveKitCameraHtml';
 const SESSION_HEALTH_POLL_MS = 5_000;
 const MAX_AUTO_RETRIES = 2;
 const AUTO_RETRY_DELAY_MS = 1_500;
+// Giữ 1 viewerId cố định cho tablet để LiveKit thay thế đúng slot cũ nếu WebView đóng đột ngột,
+// không làm rò rỉ lượt xem (monitorMaxViewers = 4).
+const TABLET_OBSERVER_VIEWER_ID = generateUuid();
 
 export interface DeliveryLiveStreamConfig {
   html: string;
@@ -225,6 +229,7 @@ export function useDeliveryLiveCamera(params: {
         const creds = await openDeliveryMonitorSession({
           robotId: targetRobotId,
           signal: abortCtrl.signal,
+          viewerId: TABLET_OBSERVER_VIEWER_ID,
           previouslyOwnedSessionIds: ownedSessionHistoryRef.current,
           getViewerSession: () => robotMapService.getViewerSession(),
         });

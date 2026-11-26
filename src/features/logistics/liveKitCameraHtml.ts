@@ -305,14 +305,22 @@ export function buildDeliveryCameraWebViewHtml(params: {
     });
   }
 
-  window.addEventListener('message', function(event) {
+  function handleParentMessage(event) {
     try {
       var msg = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
       if (msg && msg.type === 'disconnect') {
         cleanup(null, null, 'parent_disconnect');
       }
     } catch (e) {}
-  });
+  }
+  window.__disconnectLiveKit = function() {
+    cleanup(null, null, 'native_unmount');
+  };
+  window.addEventListener('message', handleParentMessage);
+  if (document && typeof document.addEventListener === 'function') {
+    document.addEventListener('message', handleParentMessage);
+  }
+  window.addEventListener('beforeunload', function() { cleanup(null, null, 'beforeunload'); });
   window.addEventListener('pagehide', function() { cleanup(null, null, 'pagehide'); });
 
   async function start() {

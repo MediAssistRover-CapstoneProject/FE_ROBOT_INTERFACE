@@ -15,40 +15,132 @@ export interface RobotDisplayModeInput {
   hasPlannedPath: boolean;
   guidance: NavigationGuidanceResult | null;
   selectedStepType?: string | null;
+  activeJobId?: string | null;
+  selectedJobStepId?: string | null;
+  robotStatus?: string | null;
+  hasArrivedAtDestination?: boolean;
   activeVoice: ActiveVoiceInteractionSummary | null;
   manualMapPreference?: boolean;
+}
+
+export interface NavigationLegKeyInput {
+  activeJobId?: string | null;
+  selectedJobStepId?: string | null;
+  selectedStepType?: string | null;
+  planEndpointId?: string | null;
+  planEndpointName?: string | null;
+  plannedPath?: ReadonlyArray<{ xM: number; yM: number }> | null;
 }
 
 export const VOICE_SPEAKING_WINDOW_MS = 12_000;
 const VOICE_FUTURE_SKEW_MS = 5_000;
 
+function normalizeUpper(value?: string | null): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed.toUpperCase() : null;
+}
+
+function normalizeLower(value?: string | null): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed.toLowerCase() : null;
+}
+
+/**
+ * Tạo khóa định danh ổn định cho một chặng dẫn đường để chốt trạng thái đã đến đích,
+ * tránh dao động SLAM quanh vùng đích làm nhấp nháy giữa bản đồ và khuôn mặt robot.
+ */
+export function buildNavigationLegKey(input: NavigationLegKeyInput): string | null {
+  const stepType = normalizeUpper(input.selectedStepType);
+  const jobId = normalizeLower(input.activeJobId);
+  const stepId = normalizeLower(input.selectedJobStepId);
+  const epId = normalizeLower(input.planEndpointId);
+  const epName = normalizeLower(input.planEndpointName);
+  const lastPt =
+    input.plannedPath && input.plannedPath.length >= 2
+      ? input.plannedPath[input.plannedPath.length - 1]
+      : null;
+  const targetCoord =
+    lastPt && Number.isFinite(lastPt.xM) && Number.isFinite(lastPt.yM)
+      ? `${lastPt.xM.toFixed(1)},${lastPt.yM.toFixed(1)}`
+      : null;
+
+  if (stepType === 'MOVE') {
+    if (stepId) {
+      return `JOB_STEP:${jobId ?? ''}:${stepId}`;
+    }
+    return `JOB_MOVE:${jobId ?? ''}:${epId ?? epName ?? targetCoord ?? ''}`;
+  }
+
+  if (stepType !== null) {
+    return null;
+  }
+
+  if (epId) {
+    return `NAV_EP:${epId}`;
+  }
+  if (epName) {
+    return `NAV_NAME:${epName}`;
+  }
+  if (targetCoord) {
+    return `NAV_PT:${targetCoord}`;
+  }
+  return null;
+}
+
 /**
  * Xác định robot đang ở luồng chỉ đường / dẫn đường hay không.
- * Khi đang dẫn đường (có lộ trình, đang ở bước MOVE, hoặc guidance TRACKING/WAITING_FOR_POSE/ARRIVED)
- * màn hình ưu tiên hiển thị bản đồ + hướng dẫn rẽ trái/phải và ẩn khuôn mặt robot.
+ * Khi đang chỉ đường (bước MOVE hoặc điều hướng độc lập đang TRACKING/WAITING_FOR_POSE)
+ * màn hình chỉ hiện bản đồ. Ngay khi đã đến nơi (ARRIVED / hasArrivedAtDestination) hoặc
+ * chuyển sang bước giao tiếp (INTERACT), luôn trả về false để hiện lại khuôn mặt robot.
  */
 export function isNavigationGuidanceActive(
   input: Pick<
     RobotDisplayModeInput,
-    'hasPlannedPath' | 'guidance' | 'selectedStepType'
+    | 'hasPlannedPath'
+    | 'guidance'
+    | 'selectedStepType'
+    | 'robotStatus'
+    | 'hasArrivedAtDestination'
   >,
 ): boolean {
-  if (input.hasPlannedPath || input.selectedStepType === 'MOVE') {
+  if (input.hasArrivedAtDestination === true || input.guidance?.state === 'ARRIVED') {
+    return false;
+  }
+
+  const stepType = normalizeUpper(input.selectedStepType);
+  if (stepType === 'MOVE') {
     return true;
   }
+  if (stepType !== null) {
+    return false;
+  }
+
+  const robotStatus = normalizeUpper(input.robotStatus);
+  if (robotStatus === 'IDLE' || robotStatus === 'OFFLINE') {
+    return false;
+  }
+
+  if (
+    input.guidance?.state === 'TRACKING' ||
+    input.guidance?.state === 'WAITING_FOR_POSE'
+  ) {
+    return true;
+  }
+
   return Boolean(
-    input.guidance &&
-      input.guidance.state !== 'IDLE' &&
-      input.guidance.state !== 'STOPPED',
+    input.hasPlannedPath === true && input.guidance?.state !== 'STOPPED',
   );
 }
 
 /**
  * Phân giải chế độ hiển thị chính trên tablet:
  * 1. Xác thực QR/Khuôn mặt (cao nhất)
- * 2. Bản đồ dẫn đường + chỉ đường rẽ trái/phải (luôn ưu tiên hơn khuôn mặt khi vào luồng chỉ đường)
- * 3. Bản đồ xem tự do nếu người dùng chủ động bấm "Xem bản đồ" lúc nhàn rỗi
- * 4. Khuôn mặt robot giao tiếp cơ bản / chờ lệnh
+ * 2. Bản đồ dẫn đường + chỉ đường rẽ trái/phải (chỉ khi đang chỉ đường và chưa đến đích)
+ * 3. Khuôn mặt robot bị khóa cứng khi đang giao tiếp giọng nói / bước INTERACT
+ * 4. Bản đồ xem tự do nếu người dùng chủ động bấm "Xem bản đồ" lúc hoàn toàn nhàn rỗi
+ * 5. Khuôn mặt robot mặc định (và ngay khi đến địa điểm)
  */
 export function resolveRobotDisplayMode(
   input: RobotDisplayModeInput,
@@ -58,6 +150,10 @@ export function resolveRobotDisplayMode(
   }
   if (isNavigationGuidanceActive(input)) {
     return 'navigation_map';
+  }
+  const stepType = normalizeUpper(input.selectedStepType);
+  if (input.activeVoice !== null || stepType === 'INTERACT') {
+    return 'robot_face';
   }
   if (input.manualMapPreference) {
     return 'idle_map';

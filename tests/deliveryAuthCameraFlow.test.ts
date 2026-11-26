@@ -1054,4 +1054,74 @@ describe('Delivery authentication 4 scan legs & live server LiveKit MONITOR came
     expect(recovered.sessionId).toBe(recoveredSessionId);
     expect(recovered.token).toBe('recovered-from-stuck-connecting');
   });
+
+  it('reuses healthy 30-minute MONITOR sessions past 9.5m, disconnects WebView cleanly on unmount, and prevents 0px-wide WebView collapse', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+
+    // 1. Healthy 30-minute BE session created 15 minutes ago with valid expiresAt & fresh deviceSeenAt MUST remain reusable
+    const healthyLongSession: MediaSessionView = {
+      sessionId: '2b793a69-ad95-47f6-bb48-f6bbd6ce65ab',
+      robotId: ROBOT_ID,
+      incidentId: null,
+      staffAccountId: ACCOUNT_ID,
+      mode: 'MONITOR',
+      state: 'ACTIVE',
+      createdAt: new Date(Date.now() - 15 * 60_000).toISOString(),
+      expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+      deviceSeenAt: new Date(Date.now() - 5_000).toISOString(),
+    };
+    expect(isOpenMonitorSessionForRobot(healthyLongSession, ROBOT_ID, ACCOUNT_ID)).toBe(true);
+
+    // Session expiring in <= 15s is NOT reusable
+    expect(
+      isOpenMonitorSessionForRobot(
+        { ...healthyLongSession, expiresAt: new Date(Date.now() + 10_000).toISOString() },
+        ROBOT_ID,
+        ACCOUNT_ID,
+      ),
+    ).toBe(false);
+
+    // Session without expiresAt still falls back to MAX_REUSABLE_SESSION_AGE_MS
+    expect(
+      isOpenMonitorSessionForRobot(
+        { ...healthyLongSession, expiresAt: null },
+        ROBOT_ID,
+        ACCOUNT_ID,
+      ),
+    ).toBe(false);
+
+    // 2. RobotAuthCameraView MUST wrap WebView in streamLayer (absoluteFillObject) + containerStyle
+    //    and MUST NOT apply position:'absolute' to WebView's own style (which collapses width to 0px inside alignItems:'center')
+    const cameraViewSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/components/RobotAuthCameraView.tsx'),
+      'utf8',
+    );
+    expect(cameraViewSrc).toContain('style={styles.streamLayer}');
+    expect(cameraViewSrc).toContain('containerStyle={styles.streamWebViewContainer}');
+    expect(cameraViewSrc).toContain('webViewRef.current = node');
+    expect(cameraViewSrc).toContain('__disconnectLiveKit');
+    const streamWebViewStyleBlock = cameraViewSrc.match(/streamWebView:\s*\{[\s\S]*?\}/)?.[0] ?? '';
+    expect(streamWebViewStyleBlock).toBeTruthy();
+    expect(streamWebViewStyleBlock).not.toContain("position: 'absolute'");
+
+    // 3. liveKitCameraHtml handles Android document message + beforeunload + __disconnectLiveKit
+    const html = buildDeliveryCameraWebViewHtml({
+      livekitUrl: 'wss://media.mediassistrover.duckdns.org',
+      livekitToken: 'livekit-room-join-token',
+      robotId: ROBOT_ID,
+      sessionKey: `QR:${STANDARD_JOB_ID}:${STEP_SENDER_ID}:DELIVERY_SENDER`,
+    });
+    expect(html).toContain("document.addEventListener('message', handleParentMessage)");
+    expect(html).toContain("window.addEventListener('beforeunload'");
+    expect(html).toContain('window.__disconnectLiveKit');
+
+    // 4. useDeliveryLiveCamera uses a stable tablet viewerId so LiveKit replaces old slots instead of leaking monitorMaxViewers
+    const hookSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/features/logistics/useDeliveryLiveCamera.ts'),
+      'utf8',
+    );
+    expect(hookSrc).toContain('TABLET_OBSERVER_VIEWER_ID');
+    expect(hookSrc).toContain('viewerId: TABLET_OBSERVER_VIEWER_ID');
+  });
 });

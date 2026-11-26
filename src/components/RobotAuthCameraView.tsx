@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   ActivityIndicator,
   Image,
@@ -59,6 +59,10 @@ export function RobotAuthCameraView({
   onLiveStreamMessage,
   onLiveStreamError,
 }: RobotAuthCameraViewProps) {
+  const webViewRef = useRef<{
+    postMessage?: (message: string) => void;
+    injectJavaScript?: (script: string) => void;
+  } | null>(null);
   const hasStreamHtml = Boolean(liveStreamHtml);
   const preview = hasStreamHtml
     ? receivedPreview
@@ -71,6 +75,20 @@ export function RobotAuthCameraView({
     (preview.feedStatus === 'connecting' ||
       preview.feedStatus === 'live' ||
       preview.feedStatus === 'stale');
+
+  useEffect(() => {
+    if (!shouldMountStream) return;
+    return () => {
+      const ref = webViewRef.current;
+      if (!ref) return;
+      try {
+        ref.postMessage?.(JSON.stringify({ type: 'disconnect' }));
+      } catch {}
+      try {
+        ref.injectJavaScript?.('window.__disconnectLiveKit && window.__disconnectLiveKit(); true;');
+      } catch {}
+    };
+  }, [liveStreamKey, shouldMountStream]);
 
   useEffect(() => {
     if (Platform.OS !== 'web' || !shouldMountStream || !onLiveStreamMessage) {
@@ -138,38 +156,48 @@ export function RobotAuthCameraView({
     <View style={styles.root} testID={testID}>
       <View style={styles.cameraFrame}>
         {shouldMountStream && liveStreamHtml ? (
-          Platform.OS === 'web' ? (
-            React.createElement('iframe', {
-              key: liveStreamKey || 'live-stream-web',
-              srcDoc: liveStreamHtml,
-              title: 'Hình ảnh camera trên thân robot',
-              allow: 'autoplay',
-              style: {
-                width: '100%',
-                height: '100%',
-                border: 'none',
-                backgroundColor: colors.darkDeepBg,
-              },
-            })
-          ) : (
-            <WebView
-              key={liveStreamKey || 'live-stream-native'}
-              source={{ html: liveStreamHtml, baseUrl: 'https://mediassistrover.duckdns.org' }}
-              style={styles.streamWebView}
-              originWhitelist={['*']}
-              javaScriptEnabled
-              domStorageEnabled
-              mediaPlaybackRequiresUserAction={false}
-              allowsInlineMediaPlayback
-              mediaCapturePermissionGrantType="deny"
-              onShouldStartLoadWithRequest={() => true}
-              onMessage={(e) => onLiveStreamMessage?.(e.nativeEvent.data)}
-              onError={(e) => {
-                if (e?.nativeEvent?.code === -999) return;
-                onLiveStreamError?.(e?.nativeEvent?.description || 'Lỗi kết nối WebView camera.');
-              }}
-            />
-          )
+          <View style={styles.streamLayer}>
+            {Platform.OS === 'web' ? (
+              React.createElement('iframe', {
+                key: liveStreamKey || 'live-stream-web',
+                srcDoc: liveStreamHtml,
+                title: 'Hình ảnh camera trên thân robot',
+                allow: 'autoplay',
+                style: {
+                  width: '100%',
+                  height: '100%',
+                  border: 'none',
+                  backgroundColor: colors.darkDeepBg,
+                },
+              })
+            ) : (
+              <WebView
+                ref={(node: any) => {
+                  webViewRef.current = node;
+                }}
+                key={liveStreamKey || 'live-stream-native'}
+                source={{ html: liveStreamHtml, baseUrl: 'https://mediassistrover.duckdns.org' }}
+                containerStyle={styles.streamWebViewContainer}
+                style={styles.streamWebView}
+                originWhitelist={['*']}
+                javaScriptEnabled
+                domStorageEnabled
+                thirdPartyCookiesEnabled
+                scrollEnabled={false}
+                bounces={false}
+                mediaPlaybackRequiresUserAction={false}
+                allowsInlineMediaPlayback
+                allowsFullscreenVideo={false}
+                mediaCapturePermissionGrantType="deny"
+                onShouldStartLoadWithRequest={() => true}
+                onMessage={(e) => onLiveStreamMessage?.(e.nativeEvent.data)}
+                onError={(e) => {
+                  if (e?.nativeEvent?.code === -999) return;
+                  onLiveStreamError?.(e?.nativeEvent?.description || 'Lỗi kết nối WebView camera.');
+                }}
+              />
+            )}
+          </View>
         ) : isLive && preview.dataUri ? (
           <Image
             source={{ uri: preview.dataUri }}
@@ -269,13 +297,25 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
   },
-  streamWebView: {
+  streamLayer: {
     position: 'absolute',
     top: 0,
     right: 0,
     bottom: 0,
     left: 0,
     zIndex: 1,
+    backgroundColor: colors.darkDeepBg,
+  },
+  streamWebViewContainer: {
+    flex: 1,
+    width: '100%',
+    height: '100%',
+    backgroundColor: colors.darkDeepBg,
+  },
+  streamWebView: {
+    flex: 1,
+    width: '100%',
+    height: '100%',
     backgroundColor: colors.darkDeepBg,
   },
   cameraImage: { width: '100%', height: '100%' },

@@ -416,16 +416,37 @@ export function parseNavigationPlanPoints(rawPlan: any): MapPlanPoint[] | null {
   return pts.length >= 2 ? pts : null;
 }
 
+const ACTIVE_GUIDANCE_STATES = new Set(['TRACKING', 'WAITING_FOR_POSE', 'ARRIVED']);
+
 export function buildNavigationGuidanceFromRaw(
   rawPlanInput: any,
   guidData: any,
 ): { navigationPlan: MapPlanPoint[] | null; planEndpointId: string | null; planEndpointName: string | null; backendGuidance: NavigationGuidanceResult | null } {
-  const rawPlan = guidData?.plan || rawPlanInput;
+  const guidState =
+    typeof guidData?.state === 'string' ? guidData.state.trim().toUpperCase() : null;
+  if (
+    guidData &&
+    typeof guidData === 'object' &&
+    (guidState === 'IDLE' || guidState === 'STOPPED') &&
+    !guidData.plan
+  ) {
+    return {
+      navigationPlan: null,
+      planEndpointId: null,
+      planEndpointName: null,
+      backendGuidance: null,
+    };
+  }
+
+  const canUseFallbackPlan =
+    guidData == null || (guidState !== null && ACTIVE_GUIDANCE_STATES.has(guidState));
+  const rawPlan = guidData?.plan || (canUseFallbackPlan ? rawPlanInput : null);
   const navigationPlan = parseNavigationPlanPoints(rawPlan);
   let backendGuidance: NavigationGuidanceResult | null = null;
   if (
     guidData &&
-    ['TRACKING', 'WAITING_FOR_POSE', 'ARRIVED'].includes(guidData.state) &&
+    guidState !== null &&
+    ACTIVE_GUIDANCE_STATES.has(guidState) &&
     navigationPlan &&
     navigationPlan.length >= 2
   ) {
