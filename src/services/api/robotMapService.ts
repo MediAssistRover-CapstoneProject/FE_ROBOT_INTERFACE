@@ -418,42 +418,95 @@ export function parseNavigationPlanPoints(rawPlan: any): MapPlanPoint[] | null {
 
 const ACTIVE_GUIDANCE_STATES = new Set(['TRACKING', 'WAITING_FOR_POSE', 'ARRIVED']);
 
+export interface NavigationGuidanceScope {
+  activeJobId?: string | null;
+  selectedJobStepId?: string | null;
+}
+
+function planMatchesExpectedScope(
+  rawPlan: any,
+  expectedScope?: NavigationGuidanceScope | null,
+): boolean {
+  if (!rawPlan || typeof rawPlan !== 'object' || !expectedScope) {
+    return true;
+  }
+  const expectedJobId =
+    typeof expectedScope.activeJobId === 'string' && expectedScope.activeJobId.trim()
+      ? expectedScope.activeJobId.trim().toLowerCase()
+      : null;
+  const planJobId =
+    typeof rawPlan.jobId === 'string' && rawPlan.jobId.trim()
+      ? rawPlan.jobId.trim().toLowerCase()
+      : null;
+  if (expectedJobId && planJobId && expectedJobId !== planJobId) {
+    return false;
+  }
+
+  const expectedStepId =
+    typeof expectedScope.selectedJobStepId === 'string' && expectedScope.selectedJobStepId.trim()
+      ? expectedScope.selectedJobStepId.trim().toLowerCase()
+      : null;
+  const planStepId =
+    typeof rawPlan.jobStepId === 'string' && rawPlan.jobStepId.trim()
+      ? rawPlan.jobStepId.trim().toLowerCase()
+      : null;
+  if (expectedStepId && planStepId && expectedStepId !== planStepId) {
+    return false;
+  }
+
+  return true;
+}
+
 export function buildNavigationGuidanceFromRaw(
   rawPlanInput: any,
   guidData: any,
+  expectedScope?: NavigationGuidanceScope | null,
 ): { navigationPlan: MapPlanPoint[] | null; planEndpointId: string | null; planEndpointName: string | null; backendGuidance: NavigationGuidanceResult | null } {
+  const emptyResult = {
+    navigationPlan: null,
+    planEndpointId: null,
+    planEndpointName: null,
+    backendGuidance: null,
+  };
   const guidState =
     typeof guidData?.state === 'string' ? guidData.state.trim().toUpperCase() : null;
   if (
     guidData &&
     typeof guidData === 'object' &&
-    (guidState === 'IDLE' || guidState === 'STOPPED') &&
-    !guidData.plan
+    (guidState === 'IDLE' || guidState === 'STOPPED')
   ) {
-    return {
-      navigationPlan: null,
-      planEndpointId: null,
-      planEndpointName: null,
-      backendGuidance: null,
-    };
+    return emptyResult;
   }
 
+  const guidPlanMatchesScope =
+    !guidData?.plan || planMatchesExpectedScope(guidData.plan, expectedScope);
+  const safeGuidData = guidPlanMatchesScope ? guidData : null;
+  const safeGuidState =
+    typeof safeGuidData?.state === 'string' ? safeGuidData.state.trim().toUpperCase() : null;
+
   const canUseFallbackPlan =
-    guidData == null || (guidState !== null && ACTIVE_GUIDANCE_STATES.has(guidState));
-  const rawPlan = guidData?.plan || (canUseFallbackPlan ? rawPlanInput : null);
+    safeGuidData == null || (safeGuidState !== null && ACTIVE_GUIDANCE_STATES.has(safeGuidState));
+  const fallbackCandidate =
+    canUseFallbackPlan && planMatchesExpectedScope(rawPlanInput, expectedScope)
+      ? rawPlanInput
+      : null;
+  const rawPlan = safeGuidData?.plan || fallbackCandidate;
+  if (rawPlan && !planMatchesExpectedScope(rawPlan, expectedScope)) {
+    return emptyResult;
+  }
   const navigationPlan = parseNavigationPlanPoints(rawPlan);
   let backendGuidance: NavigationGuidanceResult | null = null;
   if (
-    guidData &&
-    guidState !== null &&
-    ACTIVE_GUIDANCE_STATES.has(guidState) &&
+    safeGuidData &&
+    safeGuidState !== null &&
+    ACTIVE_GUIDANCE_STATES.has(safeGuidState) &&
     navigationPlan &&
     navigationPlan.length >= 2
   ) {
     const epName = rawPlan?.endpointName || 'Điểm đến';
     const remCm =
-      typeof guidData.remainingCm === 'number' ? Math.round(guidData.remainingCm) : undefined;
-    const interactionParams = guidData?.interaction?.params;
+      typeof safeGuidData.remainingCm === 'number' ? Math.round(safeGuidData.remainingCm) : undefined;
+    const interactionParams = safeGuidData?.interaction?.params;
     const speechText =
       interactionParams?.action === 'SPEAK' &&
       typeof interactionParams?.data?.text === 'string' &&
@@ -467,33 +520,33 @@ export function buildNavigationGuidanceFromRaw(
         ? interactionParams.prompt_key.trim()
         : null;
     backendGuidance = {
-      state: guidData.state,
-      direction: guidData.direction,
+      state: safeGuidData.state,
+      direction: safeGuidData.direction,
       distanceCm:
-        typeof guidData.distanceCm === 'number' ? Math.round(guidData.distanceCm) : remCm,
+        typeof safeGuidData.distanceCm === 'number' ? Math.round(safeGuidData.distanceCm) : remCm,
       remainingCm: remCm,
       turn:
-        guidData.turn &&
-        parseFiniteCoord(guidData.turn.xM) !== null &&
-        parseFiniteCoord(guidData.turn.yM) !== null
-          ? { xM: Number(guidData.turn.xM), yM: Number(guidData.turn.yM) }
+        safeGuidData.turn &&
+        parseFiniteCoord(safeGuidData.turn.xM) !== null &&
+        parseFiniteCoord(safeGuidData.turn.yM) !== null
+          ? { xM: Number(safeGuidData.turn.xM), yM: Number(safeGuidData.turn.yM) }
           : undefined,
       projection:
-        guidData.projection &&
-        parseFiniteCoord(guidData.projection.xM) !== null &&
-        parseFiniteCoord(guidData.projection.yM) !== null
-          ? { xM: Number(guidData.projection.xM), yM: Number(guidData.projection.yM) }
+        safeGuidData.projection &&
+        parseFiniteCoord(safeGuidData.projection.xM) !== null &&
+        parseFiniteCoord(safeGuidData.projection.yM) !== null
+          ? { xM: Number(safeGuidData.projection.xM), yM: Number(safeGuidData.projection.yM) }
           : undefined,
       segmentIndex:
-        typeof guidData.segmentIndex === 'number' ? guidData.segmentIndex : undefined,
-      primaryText: guidData.text || 'Đang chờ vị trí robot',
+        typeof safeGuidData.segmentIndex === 'number' ? safeGuidData.segmentIndex : undefined,
+      primaryText: safeGuidData.text || 'Đang chờ vị trí robot',
       secondaryText:
-        guidData.state === 'TRACKING' && typeof remCm === 'number'
+        safeGuidData.state === 'TRACKING' && typeof remCm === 'number'
           ? `${epName} · Còn ${remCm} cm`
           : epName,
       speechText,
       promptKey,
-      observedAt: guidData.observedAt,
+      observedAt: safeGuidData.observedAt,
     };
   }
   return {
@@ -556,7 +609,10 @@ export function buildSnapshotSummary(snapshot: any, guidData: any): RobotSnapsho
     planEndpointId,
     planEndpointName,
     backendGuidance,
-  } = buildNavigationGuidanceFromRaw(rawSnap?.navigationPlan, guidData);
+  } = buildNavigationGuidanceFromRaw(rawSnap?.navigationPlan, guidData, {
+    activeJobId: rawSnap?.activeJobId ?? null,
+    selectedJobStepId: rawSnap?.selectedJobStepId ?? null,
+  });
 
   return {
     robotId: rawSnap?.robot?.robotId || null,
@@ -1049,6 +1105,7 @@ class RobotMapService {
     robotId?: string | null,
     fallbackPlan?: any,
     signal?: AbortSignal,
+    expectedScope?: NavigationGuidanceScope | null,
   ): Promise<{
     navigationPlan: MapPlanPoint[] | null;
     planEndpointId: string | null;
@@ -1072,7 +1129,7 @@ class RobotMapService {
     recordServerTimeFromHeaders(guidRes.headers);
     const guidData = await guidRes.json().catch(() => null);
     if (!guidData) return null;
-    return buildNavigationGuidanceFromRaw(fallbackPlan, guidData);
+    return buildNavigationGuidanceFromRaw(fallbackPlan, guidData, expectedScope);
   }
 
   /**

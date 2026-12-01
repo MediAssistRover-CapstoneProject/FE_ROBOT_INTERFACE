@@ -417,6 +417,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
           arrivedLegKeyRef.current = null;
           setArrivedLegKey(null);
           guidanceReqSeqRef.current += 1;
+          secondaryFetchedAtRef.current.guidanceAt = 0;
 
           if (snap.backendGuidance?.state === 'ARRIVED') {
             snapArrived = true;
@@ -651,13 +652,18 @@ export function PatientHubScreen({ route, navigation }: Props) {
       const reqSeq = ++guidanceReqSeqRef.current;
       const fallbackPlan = snap.navigationPlan
         ? {
+            jobId: snap.activeJobId ?? null,
+            jobStepId: snap.selectedJobStepId ?? null,
             endpointId: snap.planEndpointId,
             endpointName: snap.planEndpointName,
             points: snap.navigationPlan,
           }
         : null;
       void robotMapService
-        .fetchNavigationGuidance(snap.robotId, fallbackPlan)
+        .fetchNavigationGuidance(snap.robotId, fallbackPlan, undefined, {
+          activeJobId: snap.activeJobId ?? null,
+          selectedJobStepId: snap.selectedJobStepId ?? null,
+        })
         .then((res) => {
           if (!mountedRef.current || !res) return;
           if (reqSeq !== guidanceReqSeqRef.current) return;
@@ -1005,13 +1011,18 @@ export function PatientHubScreen({ route, navigation }: Props) {
     ],
   );
 
+  const isJobMoveStep =
+    typeof selectedStepType === 'string' && selectedStepType.trim().toUpperCase() === 'MOVE';
+  const arrivalSignal = isJobMoveStep
+    ? backendGuidance?.state === 'ARRIVED'
+    : guidance?.state === 'ARRIVED';
+
   const hasArrivedAtDestination = Boolean(
-    (currentNavLegKey && arrivedLegKey === currentNavLegKey) ||
-      guidance?.state === 'ARRIVED',
+    (currentNavLegKey && arrivedLegKey === currentNavLegKey) || arrivalSignal,
   );
 
   useEffect(() => {
-    if (guidance?.state !== 'ARRIVED') {
+    if (!arrivalSignal) {
       return;
     }
     const latchKey = currentNavLegKey ?? '__ARRIVED__';
@@ -1024,7 +1035,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
     setPlanEndpointId(null);
     setPlanEndpointName(null);
     setBackendGuidance(null);
-  }, [currentNavLegKey, guidance?.state]);
+  }, [arrivalSignal, currentNavLegKey]);
 
   const isNavigationActive = isNavigationGuidanceActive({
     hasPlannedPath: Boolean(plannedPath),
@@ -1308,7 +1319,23 @@ export function PatientHubScreen({ route, navigation }: Props) {
                       </View>
                     </View>
                   </View>
-                ) : null}
+                ) : (
+                  <View style={styles.guidancePreviewBox} testID="route-planning-notice">
+                    <View style={styles.guidanceDirectionRow}>
+                      <View style={styles.guidanceSymbolBadge}>
+                        <Ionicons name="navigate-outline" size={22} color="#FFFFFF" />
+                      </View>
+                      <View style={{ flex: 1, gap: 4 }}>
+                        <AppText style={styles.guidancePrimaryText}>
+                          Đang lập lộ trình dẫn đường...
+                        </AppText>
+                        <AppText variant="caption" style={styles.guidanceSecondaryText}>
+                          Robot đang tính đường đi tới {activeDestinationLabel}
+                        </AppText>
+                      </View>
+                    </View>
+                  </View>
+                )}
               </View>
             ) : (
               <View style={styles.idleSidebarContent}>

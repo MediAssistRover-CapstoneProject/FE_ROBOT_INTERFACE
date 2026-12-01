@@ -261,6 +261,88 @@ describe('robotDisplayMode', () => {
       backendGuidance: null,
     });
 
+    // Server can return state: "STOPPED" with a non-null previous job's plan attached
+    const stoppedWithStalePlan = buildNavigationGuidanceFromRaw(null, {
+      state: 'STOPPED',
+      plan: {
+        jobId: 'old-job-1',
+        jobStepId: 'old-step-1',
+        endpointId: 'ep-old',
+        endpointName: 'Lễ tân',
+        points: [
+          { xM: 1.75, yM: 0.17 },
+          { xM: 2.16, yM: -0.02 },
+        ],
+      },
+    });
+    expect(stoppedWithStalePlan).toEqual({
+      navigationPlan: null,
+      planEndpointId: null,
+      planEndpointName: null,
+      backendGuidance: null,
+    });
+
+    // Stale TRACKING plan from a different job/step is rejected when expectedScope specifies current MOVE step
+    const crossJobStaleTracking = buildNavigationGuidanceFromRaw(
+      null,
+      {
+        state: 'TRACKING',
+        direction: 'STRAIGHT',
+        remainingCm: 5,
+        text: 'Đi thẳng 5 cm',
+        plan: {
+          jobId: 'old-job-1',
+          jobStepId: 'old-step-1',
+          endpointId: 'ep-old',
+          endpointName: 'Lễ tân',
+          points: [
+            { xM: 1.39, yM: 3.57 },
+            { xM: 1.41, yM: 3.55 },
+          ],
+        },
+      },
+      {
+        activeJobId: 'new-job-2',
+        selectedJobStepId: 'new-step-2',
+      },
+    );
+    expect(crossJobStaleTracking).toEqual({
+      navigationPlan: null,
+      planEndpointId: null,
+      planEndpointName: null,
+      backendGuidance: null,
+    });
+
+    // Matching jobId & jobStepId is accepted
+    const matchingTracking = buildNavigationGuidanceFromRaw(
+      null,
+      {
+        state: 'TRACKING',
+        direction: 'RIGHT',
+        distanceCm: 4,
+        remainingCm: 42,
+        text: 'Còn 4 cm, rẽ phải',
+        plan: {
+          jobId: 'new-job-2',
+          jobStepId: 'new-step-2',
+          endpointId: 'ep-new',
+          endpointName: 'Phòng trị liệu',
+          points: [
+            { xM: 1.15, yM: 2.27 },
+            { xM: 0.6, yM: 1.84 },
+            { xM: 0.33, yM: 2.12 },
+          ],
+        },
+      },
+      {
+        activeJobId: 'new-job-2',
+        selectedJobStepId: 'new-step-2',
+      },
+    );
+    expect(matchingTracking.navigationPlan).toHaveLength(3);
+    expect(matchingTracking.planEndpointName).toBe('Phòng trị liệu');
+    expect(matchingTracking.backendGuidance?.state).toBe('TRACKING');
+
     const activeGuidanceResult = buildNavigationGuidanceFromRaw(staleFallbackPlan, {
       state: 'TRACKING',
       direction: 'STRAIGHT',
