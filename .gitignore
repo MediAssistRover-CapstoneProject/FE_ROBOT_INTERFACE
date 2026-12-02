@@ -11,3 +11,5 @@ coverage/
 qa/
 .DS_Store
 scratch/
+
+dist-voice-check/

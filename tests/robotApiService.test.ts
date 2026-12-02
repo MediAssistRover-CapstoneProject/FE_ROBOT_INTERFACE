@@ -1486,7 +1486,8 @@ describe('robotMapService polling & viewer auth optimization', () => {
       lastCommandAt: '2026-11-19T10:00:02Z',
     });
     expect(second).toEqual(first);
-    expect(detailFetches).toBe(1);
+    // Mutable playback state cannot be cached forever without a completion flag.
+    expect(detailFetches).toBe(2);
 
     // Idle snapshot still uses active poll cadence when basic voice interaction is ACTIVE
     expect(

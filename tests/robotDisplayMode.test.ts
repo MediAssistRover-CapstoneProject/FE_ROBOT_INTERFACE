@@ -11,13 +11,16 @@ vi.mock('expo-constants', () => ({
 import {
   VOICE_SPEAKING_WINDOW_MS,
   buildNavigationLegKey,
+  computeVoiceSpeakingWindowMs,
   isNavigationGuidanceActive,
   resolveRobotDisplayMode,
   resolveRobotFaceExpression,
 } from '../src/features/patient/robotDisplayMode';
 import type { NavigationGuidanceResult } from '../src/features/navigation/navigationGuidance';
 import {
+  REMOTE_API_BASE,
   buildNavigationGuidanceFromRaw,
+  robotMapService,
   type ActiveVoiceInteractionSummary,
 } from '../src/services/api/robotMapService';
 
@@ -407,5 +410,188 @@ describe('resolveRobotFaceExpression', () => {
     expect(
       resolveRobotFaceExpression({ ...SAMPLE_VOICE, lastIntentCode: 'FAREWELL' }, baseTime),
     ).toBe('happy');
+
+    // RECEIVED command before answer_text is ready -> thinking
+    expect(
+      resolveRobotFaceExpression(
+        {
+          ...SAMPLE_VOICE,
+          latestCommandStatus: 'RECEIVED',
+          lastAnswerText: null,
+        },
+        baseTime,
+      ),
+    ).toBe('thinking');
+
+    // Short answer finishes speaking dynamically and returns to idle when session is COMPLETED
+    const shortWin = computeVoiceSpeakingWindowMs('Đã nhận yêu cầu dẫn đường.');
+    expect(shortWin).toBeLessThan(VOICE_SPEAKING_WINDOW_MS);
+    expect(
+      resolveRobotFaceExpression(
+        {
+          ...SAMPLE_VOICE,
+          status: 'COMPLETED',
+          lastAnswerText: 'Đã nhận yêu cầu dẫn đường.',
+        },
+        Date.parse('2026-11-19T10:00:00.000Z') + shortWin + 500,
+      ),
+    ).toBe('idle');
+
+    // Job INTERACT speech (invitation & arrival)
+    expect(
+      resolveRobotFaceExpression(
+        {
+          ...SAMPLE_VOICE,
+          source: 'job_interact',
+          lastIntentCode: 'INVITATION_SPEECH',
+          lastAnswerText: 'Mời bạn đi theo tôi.',
+          speechPlaybackCompleted: false,
+        },
+        Date.parse(SAMPLE_VOICE.lastCommandAt!) + 1_000,
+      ),
+    ).toBe('speaking');
+    expect(
+      resolveRobotFaceExpression(
+        {
+          ...SAMPLE_VOICE,
+          source: 'job_interact',
+          lastIntentCode: 'ARRIVAL_SPEECH',
+          lastAnswerText: 'Đã đến lễ tân rồi ạ.',
+          speechPlaybackCompleted: true,
+        },
+        baseTime,
+      ),
+    ).toBe('happy');
+  });
+
+  it('refreshes command detail when status upgrades from RECEIVED to RESOLVED and loads job INTERACT speech', async () => {
+    robotMapService.resetViewerCache();
+    const originalFetch = globalThis.fetch;
+    let commandPhase: 'RECEIVED' | 'RESOLVED' = 'RECEIVED';
+    let detailCalls = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === `${REMOTE_API_BASE}/auth/login`) {
+        return new Response(JSON.stringify({ accessToken: 'tok-voice-rt' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', Date: 'Tue, 01 Dec 2026 08:00:10 GMT' },
+        });
+      }
+      if (url.startsWith(`${REMOTE_API_BASE}/voice/interactions?robotId=robot-rt&page=0&size=1`)) {
+        return new Response(
+          JSON.stringify({
+            content: [
+              {
+                voiceInteractionId: 'int-1',
+                robotId: 'robot-rt',
+                status: commandPhase === 'RECEIVED' ? 'ACTIVE' : 'COMPLETED',
+                startedAt: '2026-12-01T08:00:00Z',
+                endedAt: commandPhase === 'RESOLVED' ? '2026-12-01T08:00:08Z' : null,
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', Date: 'Tue, 01 Dec 2026 08:00:10 GMT' },
+          },
+        );
+      }
+      if (url === `${REMOTE_API_BASE}/voice/commands?interactionId=int-1&page=0&size=1`) {
+        return new Response(
+          JSON.stringify({
+            content: [
+              {
+                voiceCommandId: 'cmd-1',
+                voiceInteractionId: 'int-1',
+                status: commandPhase,
+                intentCode: commandPhase === 'RESOLVED' ? 'ESCORT_CONFIRMATION' : null,
+                rawDataAvailable: true,
+                receivedAt: '2026-12-01T08:00:02Z',
+                processedAt: commandPhase === 'RESOLVED' ? '2026-12-01T08:00:08Z' : null,
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', Date: 'Tue, 01 Dec 2026 08:00:10 GMT' },
+          },
+        );
+      }
+      if (url === `${REMOTE_API_BASE}/voice/commands/cmd-1`) {
+        detailCalls += 1;
+        return new Response(
+          JSON.stringify({
+            voiceCommandId: 'cmd-1',
+            status: commandPhase,
+            rawText: 'Dẫn tôi đến lễ tân.',
+            parameters:
+              commandPhase === 'RESOLVED'
+                ? { answer_text: 'Đã nhận yêu cầu dẫn đường.', speech_playback_completed: false }
+                : {},
+            receivedAt: '2026-12-01T08:00:02Z',
+            processedAt: commandPhase === 'RESOLVED' ? '2026-12-01T08:00:08Z' : null,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === `${REMOTE_API_BASE}/jobs/job-interact-1`) {
+        return new Response(
+          JSON.stringify({
+            job: {
+              jobId: 'job-interact-1',
+              robotId: 'robot-rt',
+              inputJson: { arrival_text: 'Đã đến lễ tân rồi ạ.' },
+            },
+            steps: [
+              {
+                jobStepId: 'step-invite-1',
+                stepCodeSnapshot: 'ANNOUNCE_INVITATION',
+                stepTypeSnapshot: 'INTERACT',
+                status: 'RUNNING',
+                startedAt: '2026-12-01T08:00:09Z',
+                resolvedInputsJson: {
+                  action: 'SPEAK',
+                  prompt_key: 'VOICE_INVITATION',
+                  data: { text: 'Mời bạn đi theo tôi.' },
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const pendingTurn = await robotMapService.loadActiveVoiceInteraction('robot-rt', {
+        includeRecentCompletedMs: 5_500,
+      });
+      expect(pendingTurn?.latestCommandStatus).toBe('RECEIVED');
+      expect(pendingTurn?.lastUserText).toBe('Dẫn tôi đến lễ tân.');
+      expect(pendingTurn?.lastAnswerText).toBeNull();
+
+      // Upgrade to RESOLVED + COMPLETED within 5.5s grace window -> must re-fetch detail & surface answer_text!
+      commandPhase = 'RESOLVED';
+      const resolvedTurn = await robotMapService.loadActiveVoiceInteraction('robot-rt', {
+        includeRecentCompletedMs: 5_500,
+      });
+      expect(detailCalls).toBe(2);
+      expect(resolvedTurn?.status).toBe('COMPLETED');
+      expect(resolvedTurn?.lastAnswerText).toBe('Đã nhận yêu cầu dẫn đường.');
+
+      const stepSpeech = await robotMapService.loadActiveJobInteractSpeech({
+        jobId: 'job-interact-1',
+        selectedJobStepId: 'step-invite-1',
+        selectedStepCode: 'ANNOUNCE_INVITATION',
+        robotId: 'robot-rt',
+      });
+      expect(stepSpeech?.source).toBe('job_interact');
+      expect(stepSpeech?.lastAnswerText).toBe('Mời bạn đi theo tôi.');
+    } finally {
+      globalThis.fetch = originalFetch;
+      robotMapService.resetViewerCache();
+    }
   });
 });

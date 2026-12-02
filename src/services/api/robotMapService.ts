@@ -292,22 +292,40 @@ let viewerLoginCooldownUntil = 0;
 let cachedActiveRobotId: string = '0e3f1083-2546-4f45-8004-5eda5cb75a6f';
 let hasResolvedRobotId = false;
 let robotLookupCooldownUntil = 0;
+interface CachedVoiceCommandEntry {
+  detail: any;
+  status: string | null;
+  processedAt: string | null;
+  cachedAt: number;
+}
+
+interface CachedJobInteractSpeechEntry {
+  summary: ActiveVoiceInteractionSummary | null;
+  settled: boolean;
+  cachedAt: number;
+}
+
 const deliveryRequestCache = new Map<string, any>();
-const voiceCommandDetailCache = new Map<string, any>();
+const voiceCommandDetailCache = new Map<string, CachedVoiceCommandEntry>();
+const jobInteractSpeechCache = new Map<string, CachedJobInteractSpeechEntry>();
 const staffNameCache = new Map<string, string>();
 let staffDirectoryLoaded = false;
 
 export interface ActiveVoiceInteractionSummary {
   voiceInteractionId: string;
   robotId: string;
-  status: 'ACTIVE';
+  status: 'ACTIVE' | 'COMPLETED';
   startedAt: string | null;
+  endedAt?: string | null;
   detectedIntent: string | null;
   latestCommandId: string | null;
+  latestCommandStatus?: string | null;
   lastUserText: string | null;
   lastAnswerText: string | null;
   lastIntentCode: string | null;
   lastCommandAt: string | null;
+  speechPlaybackCompleted?: boolean | null;
+  source?: 'voice_interaction' | 'job_interact';
 }
 
 export interface RobotSnapshotSummary {
@@ -748,6 +766,7 @@ class RobotMapService {
     robotLookupCooldownUntil = 0;
     deliveryRequestCache.clear();
     voiceCommandDetailCache.clear();
+    jobInteractSpeechCache.clear();
     staffNameCache.clear();
     staffDirectoryLoaded = false;
   }
@@ -1772,11 +1791,18 @@ class RobotMapService {
   }
 
   /**
-   * Đọc phiên giao tiếp giọng nói đang ACTIVE của robot (GET /api/v1/voice/interactions?status=ACTIVE)
-   * kèm câu hỏi / câu trả lời mới nhất để cập nhật biểu cảm khuôn mặt robot.
+   * Đọc phiên giao tiếp giọng nói đang ACTIVE (hoặc vừa kết thúc trong vài giây cuối để không mất câu trả lời chốt)
+   * kèm câu hỏi / câu trả lời mới nhất để cập nhật biểu cảm khuôn mặt robot theo thời gian thực.
    */
   public async loadActiveVoiceInteraction(
-    robotId?: string | null
+    robotId?: string | null,
+    options?: {
+      includeRecentCompletedMs?: number;
+      signal?: AbortSignal;
+      throwOnError?: boolean;
+      onUpdate?: (summary: ActiveVoiceInteractionSummary) => void;
+      commandHint?: ActiveVoiceInteractionSummary | null;
+    },
   ): Promise<ActiveVoiceInteractionSummary | null> {
     const targetRobotId = (robotId || cachedActiveRobotId || '').trim();
     if (!targetRobotId) {
@@ -1785,86 +1811,166 @@ class RobotMapService {
 
     const token = await this.getViewerToken();
     if (!token) {
+      if (options?.throwOnError) throw new Error('Voice authentication unavailable');
       return null;
     }
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
       Accept: 'application/json',
+      'Cache-Control': 'no-cache',
     };
+    const recentCompletedMs =
+      typeof options?.includeRecentCompletedMs === 'number' &&
+      Number.isFinite(options.includeRecentCompletedMs) &&
+      options.includeRecentCompletedMs > 0
+        ? options.includeRecentCompletedMs
+        : 0;
+
+    const hint = options?.commandHint;
+    const hintRefresh = hint?.latestCommandId && hint.source !== 'job_interact'
+      ? this.refreshVoiceCommand(hint, headers, options?.signal).then((summary) => {
+          if (summary && !options?.signal?.aborted) options?.onUpdate?.(summary);
+        }).catch(() => {})
+      : Promise.resolve();
 
     try {
-      const intRes = await fetch(
-        `${REMOTE_API_BASE}/voice/interactions?robotId=${encodeURIComponent(
-          targetRobotId
-        )}&status=ACTIVE&page=0&size=1`,
-        { headers }
-      );
+      const interactionUrl =
+        recentCompletedMs > 0
+          ? `${REMOTE_API_BASE}/voice/interactions?robotId=${encodeURIComponent(
+              targetRobotId,
+            )}&page=0&size=1`
+          : `${REMOTE_API_BASE}/voice/interactions?robotId=${encodeURIComponent(
+              targetRobotId,
+            )}&status=ACTIVE&page=0&size=1`;
+
+      const intRes = await fetch(interactionUrl, {
+        headers,
+        signal: options?.signal,
+      });
       recordServerTimeFromHeaders(intRes.headers);
       if (intRes.status === 401) {
         cachedViewerToken = null;
         tokenExpiresAt = 0;
+        if (options?.throwOnError) throw new Error('Voice session expired');
         return null;
       }
       if (!intRes.ok) {
+        if (options?.throwOnError) throw new Error('Voice interaction unavailable');
         return null;
       }
 
-      const intRaw = await intRes.json().catch(() => null);
+      const intRaw = await intRes.json();
       const rows: any[] = Array.isArray(intRaw?.content) ? intRaw.content : [];
-      const activeRow = rows.find(
-        (r) =>
-          r?.status === 'ACTIVE' &&
-          typeof r?.voiceInteractionId === 'string' &&
-          (!r?.robotId || String(r.robotId).toLowerCase() === targetRobotId.toLowerCase())
-      );
-      if (!activeRow) {
+      const nowServerMs = getServerNowMs();
+      const matchedRow = rows.find((r) => {
+        if (typeof r?.voiceInteractionId !== 'string') return false;
+        if (r?.robotId && String(r.robotId).toLowerCase() !== targetRobotId.toLowerCase()) {
+          return false;
+        }
+        if (r?.status === 'ACTIVE') return true;
+        if (recentCompletedMs > 0 && r?.status === 'COMPLETED' && typeof r?.endedAt === 'string') {
+          const endedMs = Date.parse(r.endedAt);
+          if (Number.isFinite(endedMs) && nowServerMs - endedMs <= recentCompletedMs) {
+            return true;
+          }
+        }
+        return false;
+      });
+      if (!matchedRow) {
         return null;
       }
 
-      const interactionId = String(activeRow.voiceInteractionId);
+      const interactionStatus: 'ACTIVE' | 'COMPLETED' =
+        matchedRow.status === 'COMPLETED' ? 'COMPLETED' : 'ACTIVE';
+      const interactionId = String(matchedRow.voiceInteractionId);
       let latestCommandId: string | null = null;
+      let latestCommandStatus: string | undefined = undefined;
       let lastUserText: string | null = null;
       let lastAnswerText: string | null = null;
       let lastIntentCode: string | null = null;
       let lastCommandAt: string | null = null;
+      let speechPlaybackCompleted: boolean | undefined = undefined;
 
       try {
         const cmdListRes = await fetch(
           `${REMOTE_API_BASE}/voice/commands?interactionId=${encodeURIComponent(
-            interactionId
+            interactionId,
           )}&page=0&size=1`,
-          { headers }
+          { headers, signal: options?.signal },
         );
         recordServerTimeFromHeaders(cmdListRes.headers);
+        if (!cmdListRes.ok && options?.throwOnError) throw new Error('Voice command unavailable');
         if (cmdListRes.ok) {
           const cmdRaw = await cmdListRes.json().catch(() => null);
           const cmdRows: any[] = Array.isArray(cmdRaw?.content) ? cmdRaw.content : [];
           const latest = cmdRows[0];
           if (latest && typeof latest.voiceCommandId === 'string') {
             latestCommandId = latest.voiceCommandId;
+            if (typeof latest.status === 'string' && latest.status.trim()) {
+              latestCommandStatus = latest.status.trim().toUpperCase();
+            }
             lastIntentCode = typeof latest.intentCode === 'string' ? latest.intentCode : null;
+            const listProcessedAt =
+              typeof latest.processedAt === 'string' ? latest.processedAt : null;
             lastCommandAt =
-              typeof latest.processedAt === 'string'
-                ? latest.processedAt
-                : typeof latest.receivedAt === 'string'
-                  ? latest.receivedAt
-                  : null;
+              listProcessedAt ??
+              (typeof latest.receivedAt === 'string' ? latest.receivedAt : null);
 
             if (latest.rawDataAvailable === true && latestCommandId) {
-              let detail = voiceCommandDetailCache.get(latestCommandId);
+              const cachedEntry = voiceCommandDetailCache.get(latestCommandId);
+              const cachedAnswer = cachedEntry?.detail?.parameters?.answer_text;
+              const hasCachedAnswer =
+                typeof cachedAnswer === 'string' && cachedAnswer.trim().length > 0;
+              const statusChanged = Boolean(
+                latestCommandStatus &&
+                  cachedEntry?.status &&
+                  latestCommandStatus !== cachedEntry.status,
+              );
+              const processedAtChanged = Boolean(
+                listProcessedAt &&
+                  cachedEntry?.processedAt !== listProcessedAt,
+              );
+
+              let detail =
+                cachedEntry && hasCachedAnswer && !statusChanged && !processedAtChanged &&
+                  cachedEntry.detail?.parameters?.speech_playback_completed === true &&
+                  Date.now() - cachedEntry.cachedAt < 2_000
+                  ? cachedEntry.detail
+                  : null;
+
               if (!detail) {
                 const detailRes = await fetch(
                   `${REMOTE_API_BASE}/voice/commands/${encodeURIComponent(latestCommandId)}`,
-                  { headers }
+                  { headers, signal: options?.signal },
                 );
                 recordServerTimeFromHeaders(detailRes.headers);
                 if (detailRes.ok) {
                   detail = await detailRes.json().catch(() => null);
                   if (detail && typeof detail === 'object') {
-                    voiceCommandDetailCache.set(latestCommandId, detail);
+                    if (voiceCommandDetailCache.size > 120) {
+                      const oldestKey = voiceCommandDetailCache.keys().next().value;
+                      if (oldestKey) voiceCommandDetailCache.delete(oldestKey);
+                    }
+                    const resolvedStatus =
+                      typeof detail.status === 'string' && detail.status.trim()
+                        ? detail.status.trim().toUpperCase()
+                        : latestCommandStatus ?? null;
+                    const resolvedProcessedAt =
+                      typeof detail.processedAt === 'string'
+                        ? detail.processedAt
+                        : listProcessedAt;
+                    voiceCommandDetailCache.set(latestCommandId, {
+                      detail,
+                      status: resolvedStatus,
+                      processedAt: resolvedProcessedAt,
+                      cachedAt: Date.now(),
+                    });
                   }
+                } else if (cachedEntry) {
+                  detail = cachedEntry.detail;
                 }
               }
+
               if (detail && typeof detail === 'object') {
                 if (typeof detail.rawText === 'string' && detail.rawText.trim()) {
                   lastUserText = detail.rawText.trim();
@@ -1874,6 +1980,12 @@ class RobotMapService {
                   detail.parameters.answer_text.trim()
                 ) {
                   lastAnswerText = detail.parameters.answer_text.trim();
+                }
+                if (typeof detail?.parameters?.speech_playback_completed === 'boolean') {
+                  speechPlaybackCompleted = detail.parameters.speech_playback_completed;
+                }
+                if (!latestCommandStatus && typeof detail.status === 'string' && detail.status.trim()) {
+                  latestCommandStatus = detail.status.trim().toUpperCase();
                 }
                 if (!lastIntentCode && typeof detail.intentCode === 'string') {
                   lastIntentCode = detail.intentCode;
@@ -1890,25 +2002,213 @@ class RobotMapService {
             }
           }
         }
-      } catch {
-        // Không làm gián đoạn trạng thái phiên giao tiếp nếu chỉ thiếu chi tiết command
+      } catch (error) {
+        if (options?.throwOnError) throw error;
       }
 
-      return {
+      // Nếu phiên vừa COMPLETED mà không có câu trả lời nào để hiển thị nốt thì bỏ qua ngay
+      if (interactionStatus === 'COMPLETED' && !lastAnswerText) {
+        return null;
+      }
+
+      const summary: ActiveVoiceInteractionSummary = {
         voiceInteractionId: interactionId,
-        robotId: String(activeRow.robotId || targetRobotId),
-        status: 'ACTIVE',
-        startedAt: typeof activeRow.startedAt === 'string' ? activeRow.startedAt : null,
+        robotId: String(matchedRow.robotId || targetRobotId),
+        status: interactionStatus,
+        startedAt: typeof matchedRow.startedAt === 'string' ? matchedRow.startedAt : null,
         detectedIntent:
-          typeof activeRow.detectedIntent === 'string' ? activeRow.detectedIntent : null,
+          typeof matchedRow.detectedIntent === 'string' ? matchedRow.detectedIntent : null,
         latestCommandId,
         lastUserText,
         lastAnswerText,
         lastIntentCode,
         lastCommandAt,
       };
-    } catch {
+      if (interactionStatus === 'COMPLETED' && typeof matchedRow.endedAt === 'string') {
+        summary.endedAt = matchedRow.endedAt;
+      }
+      if (latestCommandStatus !== undefined) {
+        summary.latestCommandStatus = latestCommandStatus;
+      }
+      if (speechPlaybackCompleted !== undefined) {
+        summary.speechPlaybackCompleted = speechPlaybackCompleted;
+      }
+      return summary;
+    } catch (error) {
+      if (options?.throwOnError) throw error;
       return null;
+    } finally {
+      await hintRefresh;
+    }
+  }
+
+  private async refreshVoiceCommand(
+    hint: ActiveVoiceInteractionSummary,
+    headers: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<ActiveVoiceInteractionSummary | null> {
+    const res = await fetch(`${REMOTE_API_BASE}/voice/commands/${encodeURIComponent(hint.latestCommandId!)}`, { headers, signal });
+    if (!res.ok) return null;
+    const detail = await res.json();
+    if (detail?.voiceCommandId !== hint.latestCommandId ||
+        (detail.voiceInteractionId && detail.voiceInteractionId !== hint.voiceInteractionId)) return null;
+    const parameters = detail.parameters;
+    const answer = typeof parameters?.answer_text === 'string' ? parameters.answer_text.trim() : null;
+    const status = typeof detail.status === 'string' ? detail.status.trim().toUpperCase() : hint.latestCommandStatus;
+    const processedAt = typeof detail.processedAt === 'string' ? detail.processedAt : null;
+    voiceCommandDetailCache.set(hint.latestCommandId!, { detail, status: status ?? null, processedAt, cachedAt: Date.now() });
+    return {
+      ...hint, lastAnswerText: answer || null,
+      lastUserText: typeof detail.rawText === 'string' ? detail.rawText.trim() : hint.lastUserText,
+      latestCommandStatus: status,
+      lastCommandAt: processedAt ?? hint.lastCommandAt,
+      speechPlaybackCompleted: typeof parameters?.speech_playback_completed === 'boolean' ? parameters.speech_playback_completed : undefined,
+    };
+  }
+
+  /**
+   * Đọc lời thoại thực tế của bước INTERACT trong Job đang chạy (ví dụ ANNOUNCE_INVITATION:
+   * "Mời bạn đi theo tôi.", ANNOUNCE_ARRIVAL: "Đã đến lễ tân rồi ạ.") để khuôn mặt robot
+   * nhép miệng và hiện đúng câu nói theo thời gian thực.
+   */
+  public async loadActiveJobInteractSpeech(params: {
+    jobId?: string | null;
+    selectedJobStepId?: string | null;
+    selectedStepCode?: string | null;
+    robotId?: string | null;
+    signal?: AbortSignal;
+    throwOnError?: boolean;
+  }): Promise<ActiveVoiceInteractionSummary | null> {
+    const jobId = typeof params.jobId === 'string' ? params.jobId.trim() : '';
+    if (!jobId) {
+      return null;
+    }
+    const stepId =
+      typeof params.selectedJobStepId === 'string' && params.selectedJobStepId.trim()
+        ? params.selectedJobStepId.trim()
+        : '';
+    const stepCodeUpper =
+      typeof params.selectedStepCode === 'string' && params.selectedStepCode.trim()
+        ? params.selectedStepCode.trim().toUpperCase()
+        : '';
+    const cacheKey = `${jobId.toLowerCase()}:${stepId.toLowerCase() || stepCodeUpper}`;
+    const now = Date.now();
+    const cached = jobInteractSpeechCache.get(cacheKey);
+    if (cached && (cached.settled || now - cached.cachedAt < 200)) {
+      return cached.summary;
+    }
+
+    const token = await this.getViewerToken();
+    if (!token) {
+      if (params.throwOnError) throw new Error('Job speech authentication unavailable');
+      return cached?.summary ?? null;
+    }
+
+    try {
+      const res = await fetch(`${REMOTE_API_BASE}/jobs/${encodeURIComponent(jobId)}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        signal: params.signal,
+      });
+      recordServerTimeFromHeaders(res.headers);
+      if (res.status === 401) {
+        cachedViewerToken = null;
+        tokenExpiresAt = 0;
+        if (params.throwOnError) throw new Error('Job speech session expired');
+        return null;
+      }
+      if (!res.ok) {
+        if (params.throwOnError) throw new Error('Job speech unavailable');
+        return cached?.summary ?? null;
+      }
+
+      const raw = await res.json();
+      const data = raw?.data ?? raw;
+      const job = data?.job ?? data;
+      const steps: any[] = Array.isArray(data?.steps) ? data.steps : [];
+      const targetStep =
+        (stepId
+          ? steps.find(
+              (s) =>
+                typeof s?.jobStepId === 'string' &&
+                s.jobStepId.toLowerCase() === stepId.toLowerCase(),
+            )
+          : null) ??
+        (stepCodeUpper
+          ? steps.find(
+              (s) =>
+                typeof s?.stepCodeSnapshot === 'string' &&
+                s.stepCodeSnapshot.trim().toUpperCase() === stepCodeUpper,
+            )
+          : null) ??
+        null;
+
+      const resolvedText =
+        typeof targetStep?.resolvedInputsJson?.data?.text === 'string' &&
+        targetStep.resolvedInputsJson.data.text.trim()
+          ? targetStep.resolvedInputsJson.data.text.trim()
+          : null;
+      const jobInput = job?.inputJson && typeof job.inputJson === 'object' ? job.inputJson : {};
+      const fallbackText =
+        stepCodeUpper.includes('ARRIVAL') &&
+        typeof jobInput.arrival_text === 'string' &&
+        jobInput.arrival_text.trim()
+          ? jobInput.arrival_text.trim()
+          : typeof jobInput.announcement_text === 'string' && jobInput.announcement_text.trim()
+            ? jobInput.announcement_text.trim()
+            : null;
+      const spokenText = resolvedText ?? fallbackText;
+      if (!spokenText) {
+        jobInteractSpeechCache.set(cacheKey, { summary: null, settled: false, cachedAt: now });
+        return null;
+      }
+
+      const stepStatus =
+        typeof targetStep?.status === 'string' ? targetStep.status.trim().toUpperCase() : null;
+      const playbackCompleted =
+        stepStatus === 'SUCCEEDED' ||
+        targetStep?.resultJson?.completed === true ||
+        targetStep?.resultJson?.values?.playback_completed === true;
+      const startedAt =
+        (typeof targetStep?.startedAt === 'string' && targetStep.startedAt) ||
+        (typeof targetStep?.selectedAt === 'string' && targetStep.selectedAt) ||
+        cached?.summary?.startedAt ||
+        new Date(getServerNowMs()).toISOString();
+      const promptKey =
+        typeof targetStep?.resolvedInputsJson?.prompt_key === 'string'
+          ? targetStep.resolvedInputsJson.prompt_key.trim().toUpperCase()
+          : stepCodeUpper;
+      const summary: ActiveVoiceInteractionSummary = {
+        voiceInteractionId: `job-interact:${jobId}:${stepId || stepCodeUpper}`,
+        robotId: String(params.robotId || job?.robotId || cachedActiveRobotId || ''),
+        status: playbackCompleted ? 'COMPLETED' : 'ACTIVE',
+        startedAt,
+        detectedIntent: promptKey || null,
+        latestCommandId: stepId || null,
+        latestCommandStatus: stepStatus ?? 'RUNNING',
+        lastUserText: null,
+        lastAnswerText: spokenText,
+        lastIntentCode: stepCodeUpper.includes('ARRIVAL') ? 'ARRIVAL_SPEECH' : 'INVITATION_SPEECH',
+        lastCommandAt: startedAt,
+        speechPlaybackCompleted: playbackCompleted,
+        source: 'job_interact',
+      };
+
+      if (jobInteractSpeechCache.size > 60) {
+        const oldestKey = jobInteractSpeechCache.keys().next().value;
+        if (oldestKey) jobInteractSpeechCache.delete(oldestKey);
+      }
+      jobInteractSpeechCache.set(cacheKey, {
+        summary,
+        settled: playbackCompleted,
+        cachedAt: now,
+      });
+      return summary;
+    } catch (error) {
+      if (params.throwOnError) throw error;
+      return cached?.summary ?? null;
     }
   }
 }

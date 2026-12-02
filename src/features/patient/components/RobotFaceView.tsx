@@ -1,5 +1,12 @@
-import React, { useEffect, useRef } from 'react';
-import { Animated, Pressable, StyleSheet, View } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AccessibilityInfo,
+  Animated,
+  Easing,
+  Pressable,
+  StyleSheet,
+  View,
+} from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import Svg, { Circle, Path, Rect } from 'react-native-svg';
 import { AudioWaveform } from '../../../components/AudioWaveform';
@@ -16,15 +23,34 @@ export interface RobotFaceViewProps {
   onOpenMap: () => void;
 }
 
+const EASE_OUT_STRONG = Easing.bezier(0.23, 1, 0.32, 1);
+const EASE_IN_OUT_SMOOTH = Easing.bezier(0.77, 0, 0.175, 1);
+
 const EXPRESSION_STATUS: Record<
   RobotFaceExpression,
   { label: string; dotColor: string }
 > = {
   listening: { label: 'Đang lắng nghe', dotColor: '#4ADE80' },
+  thinking: { label: 'Đang suy nghĩ', dotColor: '#FBBF24' },
   speaking: { label: 'Đang trả lời', dotColor: '#38BDF8' },
   happy: { label: 'Đang trò chuyện', dotColor: '#4ADE80' },
   idle: { label: 'Sẵn sàng giao tiếp', dotColor: '#38BDF8' },
 };
+
+const SPEECH_SYLLABLE_STEPS: ReadonlyArray<{
+  sy: number;
+  sx: number;
+  ms: number;
+}> = [
+  { sy: 0.92, sx: 0.95, ms: 115 },
+  { sy: 0.42, sx: 1.04, ms: 95 },
+  { sy: 1.08, sx: 0.92, ms: 130 },
+  { sy: 0.32, sx: 1.05, ms: 90 },
+  { sy: 0.78, sx: 0.97, ms: 110 },
+  { sy: 0.52, sx: 1.02, ms: 95 },
+  { sy: 0.96, sx: 0.94, ms: 125 },
+  { sy: 0.25, sx: 1.03, ms: 120 },
+];
 
 export function RobotFaceView({
   expression,
@@ -33,107 +59,439 @@ export function RobotFaceView({
   allowOpenMap = activeVoice === null,
   onOpenMap,
 }: RobotFaceViewProps) {
-  const blinkAnim = useRef(new Animated.Value(1)).current;
-  const mouthAnim = useRef(new Animated.Value(0.35)).current;
-  const floatAnim = useRef(new Animated.Value(0)).current;
+  const [reduceMotion, setReduceMotion] = useState(false);
 
-  // Nhịp chớp mắt tự nhiên (~3.8s/lần) + dao động nhẹ theo trạng thái sống động của robot
+  const blinkAnim = useRef(new Animated.Value(1)).current;
+  const floatAnim = useRef(new Animated.Value(0)).current;
+  const pupilX = useRef(new Animated.Value(0)).current;
+  const pupilY = useRef(new Animated.Value(0)).current;
+  const pupilScale = useRef(new Animated.Value(1)).current;
+  const eyeHaloOpacity = useRef(new Animated.Value(0)).current;
+  const mouthScaleY = useRef(new Animated.Value(0.36)).current;
+  const mouthScaleX = useRef(new Animated.Value(1)).current;
+
   useEffect(() => {
-    const blinkLoop = Animated.loop(
-      Animated.sequence([
-        Animated.delay(3_200),
-        Animated.timing(blinkAnim, {
-          toValue: 0.08,
-          duration: 110,
-          useNativeDriver: true,
-        }),
-        Animated.timing(blinkAnim, {
-          toValue: 1,
-          duration: 140,
-          useNativeDriver: true,
-        }),
-        Animated.delay(350),
-      ]),
-    );
+    let alive = true;
+    AccessibilityInfo.isReduceMotionEnabled()
+      .then((enabled) => {
+        if (alive) setReduceMotion(Boolean(enabled));
+      })
+      .catch(() => {});
+    const sub = AccessibilityInfo.addEventListener?.('reduceMotionChanged', (enabled) => {
+      setReduceMotion(Boolean(enabled));
+    });
+    return () => {
+      alive = false;
+      sub?.remove?.();
+    };
+  }, []);
+
+  // 1. Nhịp thở nhẹ & chớp mắt tự nhiên ngẫu nhiên (kèm chớp kép tự nhiên như sinh vật thật)
+  useEffect(() => {
+    if (reduceMotion) {
+      blinkAnim.setValue(1);
+      floatAnim.setValue(0);
+      return undefined;
+    }
+
     const floatLoop = Animated.loop(
       Animated.sequence([
         Animated.timing(floatAnim, {
-          toValue: -4,
-          duration: 1_800,
+          toValue: -3.5,
+          duration: 2_200,
+          easing: Easing.inOut(Easing.sin),
           useNativeDriver: true,
         }),
         Animated.timing(floatAnim, {
           toValue: 0,
-          duration: 1_800,
+          duration: 2_200,
+          easing: Easing.inOut(Easing.sin),
           useNativeDriver: true,
         }),
       ]),
     );
-
-    blinkLoop.start();
     floatLoop.start();
 
-    return () => {
-      blinkLoop.stop();
-      floatLoop.stop();
-    };
-  }, [blinkAnim, floatAnim]);
+    let cancelled = false;
+    let blinkTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // Chuyển động miệng khi robot đang nói hoặc đang lắng nghe
-  useEffect(() => {
-    if (expression === 'speaking') {
-      const talkLoop = Animated.loop(
-        Animated.sequence([
-          Animated.timing(mouthAnim, {
-            toValue: 1,
-            duration: 170,
+    const scheduleNextBlink = () => {
+      if (cancelled) return;
+      const delayMs = 2_400 + Math.round(Math.random() * 2_800);
+      blinkTimer = setTimeout(() => {
+        if (cancelled) return;
+        const isDoubleBlink = Math.random() < 0.22;
+        const singleBlink = [
+          Animated.timing(blinkAnim, {
+            toValue: 0.07,
+            duration: 85,
+            easing: Easing.out(Easing.quad),
             useNativeDriver: true,
           }),
-          Animated.timing(mouthAnim, {
+          Animated.timing(blinkAnim, {
+            toValue: 1,
+            duration: 140,
+            easing: EASE_OUT_STRONG,
+            useNativeDriver: true,
+          }),
+        ];
+        const seq = isDoubleBlink
+          ? [
+              ...singleBlink,
+              Animated.delay(85),
+              ...singleBlink,
+            ]
+          : singleBlink;
+        Animated.sequence(seq).start(() => {
+          scheduleNextBlink();
+        });
+      }, delayMs);
+    };
+
+    scheduleNextBlink();
+
+    return () => {
+      cancelled = true;
+      if (blinkTimer) clearTimeout(blinkTimer);
+      floatLoop.stop();
+      blinkAnim.stopAnimation();
+    };
+  }, [blinkAnim, floatAnim, reduceMotion]);
+
+  // 2. Ánh nhìn đồng tử (gaze micro-saccades) & quầng sáng lắng nghe theo biểu cảm
+  useEffect(() => {
+    pupilX.stopAnimation();
+    pupilY.stopAnimation();
+    pupilScale.stopAnimation();
+    eyeHaloOpacity.stopAnimation();
+
+    if (reduceMotion) {
+      pupilX.setValue(0);
+      pupilY.setValue(0);
+      pupilScale.setValue(1);
+      eyeHaloOpacity.setValue(expression === 'listening' ? 0.85 : 0);
+      return undefined;
+    }
+
+    if (expression === 'listening') {
+      Animated.parallel([
+        Animated.timing(pupilX, {
+          toValue: 0,
+          duration: 180,
+          easing: EASE_OUT_STRONG,
+          useNativeDriver: true,
+        }),
+        Animated.timing(pupilY, {
+          toValue: -1,
+          duration: 180,
+          easing: EASE_OUT_STRONG,
+          useNativeDriver: true,
+        }),
+        Animated.timing(pupilScale, {
+          toValue: 1.06,
+          duration: 200,
+          easing: EASE_OUT_STRONG,
+          useNativeDriver: true,
+        }),
+      ]).start();
+
+      const haloLoop = Animated.loop(
+        Animated.sequence([
+          Animated.timing(eyeHaloOpacity, {
+            toValue: 0.95,
+            duration: 900,
+            easing: Easing.inOut(Easing.sin),
+            useNativeDriver: true,
+          }),
+          Animated.timing(eyeHaloOpacity, {
             toValue: 0.35,
-            duration: 160,
+            duration: 900,
+            easing: Easing.inOut(Easing.sin),
             useNativeDriver: true,
           }),
         ]),
       );
+      haloLoop.start();
+      return () => haloLoop.stop();
+    }
+
+    Animated.timing(eyeHaloOpacity, {
+      toValue: 0,
+      duration: 180,
+      easing: EASE_OUT_STRONG,
+      useNativeDriver: true,
+    }).start();
+
+    if (expression === 'thinking') {
+      Animated.timing(pupilScale, {
+        toValue: 0.96,
+        duration: 180,
+        easing: EASE_OUT_STRONG,
+        useNativeDriver: true,
+      }).start();
+
+      const thinkGazeLoop = Animated.loop(
+        Animated.sequence([
+          Animated.parallel([
+            Animated.timing(pupilX, {
+              toValue: 5.5,
+              duration: 420,
+              easing: EASE_IN_OUT_SMOOTH,
+              useNativeDriver: true,
+            }),
+            Animated.timing(pupilY, {
+              toValue: -4.5,
+              duration: 420,
+              easing: EASE_IN_OUT_SMOOTH,
+              useNativeDriver: true,
+            }),
+          ]),
+          Animated.delay(750),
+          Animated.parallel([
+            Animated.timing(pupilX, {
+              toValue: -4,
+              duration: 520,
+              easing: EASE_IN_OUT_SMOOTH,
+              useNativeDriver: true,
+            }),
+            Animated.timing(pupilY, {
+              toValue: -4,
+              duration: 520,
+              easing: EASE_IN_OUT_SMOOTH,
+              useNativeDriver: true,
+            }),
+          ]),
+          Animated.delay(650),
+        ]),
+      );
+      thinkGazeLoop.start();
+      return () => thinkGazeLoop.stop();
+    }
+
+    if (expression === 'speaking') {
+      Animated.timing(pupilScale, {
+        toValue: 1.03,
+        duration: 180,
+        easing: EASE_OUT_STRONG,
+        useNativeDriver: true,
+      }).start();
+
+      const talkGazeLoop = Animated.loop(
+        Animated.sequence([
+          Animated.parallel([
+            Animated.timing(pupilX, {
+              toValue: -2,
+              duration: 900,
+              easing: Easing.inOut(Easing.sin),
+              useNativeDriver: true,
+            }),
+            Animated.timing(pupilY, {
+              toValue: -1,
+              duration: 900,
+              easing: Easing.inOut(Easing.sin),
+              useNativeDriver: true,
+            }),
+          ]),
+          Animated.delay(600),
+          Animated.parallel([
+            Animated.timing(pupilX, {
+              toValue: 2,
+              duration: 950,
+              easing: Easing.inOut(Easing.sin),
+              useNativeDriver: true,
+            }),
+            Animated.timing(pupilY, {
+              toValue: 0.5,
+              duration: 950,
+              easing: Easing.inOut(Easing.sin),
+              useNativeDriver: true,
+            }),
+          ]),
+          Animated.delay(700),
+        ]),
+      );
+      talkGazeLoop.start();
+      return () => talkGazeLoop.stop();
+    }
+
+    // Idle / Happy: ánh nhìn thư thái có khoảng nghỉ dài tự nhiên
+    Animated.timing(pupilScale, {
+      toValue: 1,
+      duration: 200,
+      easing: EASE_OUT_STRONG,
+      useNativeDriver: true,
+    }).start();
+
+    const idleGazeLoop = Animated.loop(
+      Animated.sequence([
+        Animated.parallel([
+          Animated.timing(pupilX, {
+            toValue: 0,
+            duration: 320,
+            easing: EASE_OUT_STRONG,
+            useNativeDriver: true,
+          }),
+          Animated.timing(pupilY, {
+            toValue: 0,
+            duration: 320,
+            easing: EASE_OUT_STRONG,
+            useNativeDriver: true,
+          }),
+        ]),
+        Animated.delay(2_600),
+        Animated.parallel([
+          Animated.timing(pupilX, {
+            toValue: -4.5,
+            duration: 380,
+            easing: EASE_IN_OUT_SMOOTH,
+            useNativeDriver: true,
+          }),
+          Animated.timing(pupilY, {
+            toValue: -1.5,
+            duration: 380,
+            easing: EASE_IN_OUT_SMOOTH,
+            useNativeDriver: true,
+          }),
+        ]),
+        Animated.delay(1_400),
+        Animated.parallel([
+          Animated.timing(pupilX, {
+            toValue: 4.5,
+            duration: 420,
+            easing: EASE_IN_OUT_SMOOTH,
+            useNativeDriver: true,
+          }),
+          Animated.timing(pupilY, {
+            toValue: -1,
+            duration: 420,
+            easing: EASE_IN_OUT_SMOOTH,
+            useNativeDriver: true,
+          }),
+        ]),
+        Animated.delay(1_300),
+      ]),
+    );
+    idleGazeLoop.start();
+    return () => idleGazeLoop.stop();
+  }, [expression, eyeHaloOpacity, pupilScale, pupilX, pupilY, reduceMotion]);
+
+  // 3. Nhịp nhép miệng đa âm tiết tự nhiên khi đang nói / lắng nghe / suy nghĩ
+  useEffect(() => {
+    mouthScaleY.stopAnimation();
+    mouthScaleX.stopAnimation();
+
+    if (reduceMotion) {
+      mouthScaleY.setValue(expression === 'speaking' ? 0.75 : 0.4);
+      mouthScaleX.setValue(1);
+      return undefined;
+    }
+
+    if (expression === 'speaking') {
+      const syllableAnimations = SPEECH_SYLLABLE_STEPS.map((step) =>
+        Animated.parallel([
+          Animated.timing(mouthScaleY, {
+            toValue: step.sy,
+            duration: step.ms,
+            easing: Easing.inOut(Easing.sin),
+            useNativeDriver: true,
+          }),
+          Animated.timing(mouthScaleX, {
+            toValue: step.sx,
+            duration: step.ms,
+            easing: Easing.inOut(Easing.sin),
+            useNativeDriver: true,
+          }),
+        ]),
+      );
+      const talkLoop = Animated.loop(Animated.sequence(syllableAnimations));
       talkLoop.start();
-      return () => {
-        talkLoop.stop();
-      };
+      return () => talkLoop.stop();
     }
 
     if (expression === 'listening') {
+      mouthScaleY.setValue(1);
       const listenLoop = Animated.loop(
         Animated.sequence([
-          Animated.timing(mouthAnim, {
-            toValue: 0.65,
-            duration: 600,
+          Animated.timing(mouthScaleX, {
+            toValue: 1.08,
+            duration: 750,
+            easing: Easing.inOut(Easing.sin),
             useNativeDriver: true,
           }),
-          Animated.timing(mouthAnim, {
-            toValue: 0.3,
-            duration: 600,
+          Animated.timing(mouthScaleX, {
+            toValue: 0.78,
+            duration: 750,
+            easing: Easing.inOut(Easing.sin),
             useNativeDriver: true,
           }),
         ]),
       );
       listenLoop.start();
-      return () => {
-        listenLoop.stop();
-      };
+      return () => listenLoop.stop();
     }
 
-    mouthAnim.setValue(0.35);
-    return undefined;
-  }, [expression, mouthAnim]);
+    if (expression === 'thinking') {
+      const thinkMouthLoop = Animated.loop(
+        Animated.sequence([
+          Animated.parallel([
+            Animated.timing(mouthScaleX, {
+              toValue: 0.72,
+              duration: 500,
+              easing: Easing.inOut(Easing.sin),
+              useNativeDriver: true,
+            }),
+            Animated.timing(mouthScaleY, {
+              toValue: 0.62,
+              duration: 500,
+              easing: Easing.inOut(Easing.sin),
+              useNativeDriver: true,
+            }),
+          ]),
+          Animated.parallel([
+            Animated.timing(mouthScaleX, {
+              toValue: 0.9,
+              duration: 500,
+              easing: Easing.inOut(Easing.sin),
+              useNativeDriver: true,
+            }),
+            Animated.timing(mouthScaleY, {
+              toValue: 0.45,
+              duration: 500,
+              easing: Easing.inOut(Easing.sin),
+              useNativeDriver: true,
+            }),
+          ]),
+        ]),
+      );
+      thinkMouthLoop.start();
+      return () => thinkMouthLoop.stop();
+    }
 
+    Animated.parallel([
+      Animated.timing(mouthScaleY, {
+        toValue: 0.36,
+        duration: 160,
+        easing: EASE_OUT_STRONG,
+        useNativeDriver: true,
+      }),
+      Animated.timing(mouthScaleX, {
+        toValue: 1,
+        duration: 160,
+        easing: EASE_OUT_STRONG,
+        useNativeDriver: true,
+      }),
+    ]).start();
+    return undefined;
+  }, [expression, mouthScaleX, mouthScaleY, reduceMotion]);
+
+  // Captions render in the same commit as the new utterance. No fade/reveal delay.
   const statusMeta =
     expression === 'idle' && !mqttConnected
       ? { label: 'Chế độ chờ', dotColor: '#FCD34D' }
       : EXPRESSION_STATUS[expression];
 
-  const isListeningGlow = expression === 'listening';
   const showWave = expression === 'speaking' || expression === 'listening';
+  const isThinking = expression === 'thinking';
 
   return (
     <View style={styles.root} testID="robot-face-view">
@@ -171,64 +529,89 @@ export function RobotFaceView({
         >
           <View style={styles.eyesRow}>
             {[0, 1].map((eyeIndex) => (
-              <Animated.View
-                key={eyeIndex}
-                style={[
-                  styles.eyeWrap,
-                  isListeningGlow && styles.eyeWrapListening,
-                  expression !== 'happy'
-                    ? { transform: [{ scaleY: blinkAnim }] }
-                    : undefined,
-                ]}
-              >
-                {expression === 'happy' ? (
-                  <Svg width={96} height={86} viewBox="0 0 96 86">
-                    <Path
-                      d="M 14 54 Q 48 16 82 54"
-                      fill="none"
-                      stroke="#67E8F9"
-                      strokeWidth={11}
-                      strokeLinecap="round"
-                    />
-                    <Path
-                      d="M 14 54 Q 48 16 82 54"
-                      fill="none"
-                      stroke="#E0F2FE"
-                      strokeWidth={5}
-                      strokeLinecap="round"
-                    />
-                  </Svg>
-                ) : (
-                  <Svg width={96} height={86} viewBox="0 0 96 86">
-                    <Rect
-                      x={10}
-                      y={6}
-                      width={76}
-                      height={74}
-                      rx={36}
-                      fill="#0E5B7E"
-                    />
-                    <Rect
-                      x={16}
-                      y={12}
-                      width={64}
-                      height={62}
-                      rx={30}
-                      fill="#38BDF8"
-                    />
-                    <Rect
-                      x={24}
-                      y={18}
-                      width={48}
-                      height={48}
-                      rx={22}
-                      fill="#BAE6FD"
-                    />
-                    <Circle cx={38} cy={32} r={9} fill="#FFFFFF" />
-                    <Circle cx={57} cy={49} r={4.5} fill="#E0F2FE" />
-                  </Svg>
-                )}
-              </Animated.View>
+              <View key={eyeIndex} style={styles.eyeSlot}>
+                <Animated.View
+                  pointerEvents="none"
+                  style={[
+                    styles.eyeListeningHalo,
+                    { opacity: eyeHaloOpacity },
+                  ]}
+                />
+                <Animated.View
+                  style={[
+                    styles.eyeWrap,
+                    expression !== 'happy'
+                      ? { transform: [{ scaleY: blinkAnim }] }
+                      : undefined,
+                  ]}
+                >
+                  {expression === 'happy' ? (
+                    <Svg width={96} height={86} viewBox="0 0 96 86">
+                      <Path
+                        d="M 14 54 Q 48 16 82 54"
+                        fill="none"
+                        stroke="#67E8F9"
+                        strokeWidth={11}
+                        strokeLinecap="round"
+                      />
+                      <Path
+                        d="M 14 54 Q 48 16 82 54"
+                        fill="none"
+                        stroke="#E0F2FE"
+                        strokeWidth={5}
+                        strokeLinecap="round"
+                      />
+                    </Svg>
+                  ) : (
+                    <View style={styles.eyeSocket}>
+                      <Svg width={96} height={86} viewBox="0 0 96 86">
+                        <Rect
+                          x={10}
+                          y={6}
+                          width={76}
+                          height={74}
+                          rx={36}
+                          fill="#0E5B7E"
+                        />
+                        <Rect
+                          x={15}
+                          y={11}
+                          width={66}
+                          height={64}
+                          rx={31}
+                          fill="#38BDF8"
+                        />
+                      </Svg>
+                      <Animated.View
+                        pointerEvents="none"
+                        style={[
+                          styles.pupilLayer,
+                          {
+                            transform: [
+                              { translateX: pupilX },
+                              { translateY: pupilY },
+                              { scale: pupilScale },
+                            ],
+                          },
+                        ]}
+                      >
+                        <Svg width={96} height={86} viewBox="0 0 96 86">
+                          <Rect
+                            x={24}
+                            y={18}
+                            width={48}
+                            height={48}
+                            rx={22}
+                            fill="#BAE6FD"
+                          />
+                          <Circle cx={38} cy={32} r={9.5} fill="#FFFFFF" />
+                          <Circle cx={57} cy={49} r={4.5} fill="#E0F2FE" />
+                        </Svg>
+                      </Animated.View>
+                    </View>
+                  )}
+                </Animated.View>
+              </View>
             ))}
           </View>
 
@@ -237,14 +620,31 @@ export function RobotFaceView({
               <Animated.View
                 style={[
                   styles.speakingMouth,
-                  { transform: [{ scaleY: mouthAnim }] },
+                  {
+                    transform: [
+                      { scaleX: mouthScaleX },
+                      { scaleY: mouthScaleY },
+                    ],
+                  },
                 ]}
               />
             ) : expression === 'listening' ? (
               <Animated.View
                 style={[
                   styles.listeningMouth,
-                  { transform: [{ scaleX: mouthAnim }] },
+                  { transform: [{ scaleX: mouthScaleX }] },
+                ]}
+              />
+            ) : expression === 'thinking' ? (
+              <Animated.View
+                style={[
+                  styles.thinkingMouth,
+                  {
+                    transform: [
+                      { scaleX: mouthScaleX },
+                      { scaleY: mouthScaleY },
+                    ],
+                  },
                 ]}
               />
             ) : (
@@ -265,12 +665,20 @@ export function RobotFaceView({
           </View>
         </Animated.View>
 
-        {/* Thanh lời thoại / hướng dẫn cơ bản phía dưới (chừa góc phải cho nút SOS nổi) */}
+        {/* Thanh lời thoại thời gian thực phía dưới (chừa góc phải cho nút SOS nổi) */}
         <View style={styles.bottomCard}>
           <View style={styles.dialogRow}>
             {showWave ? (
               <View style={styles.waveWrap}>
-                <AudioWaveform color="#67E8F9" count={10} height={26} />
+                <AudioWaveform
+                  color={expression === 'listening' ? '#4ADE80' : '#67E8F9'}
+                  count={10}
+                  height={26}
+                />
+              </View>
+            ) : isThinking ? (
+              <View style={styles.thinkingBadge}>
+                <Ionicons name="sparkles-outline" size={20} color="#FDE68A" />
               </View>
             ) : (
               <View style={styles.botBadge}>
@@ -286,8 +694,17 @@ export function RobotFaceView({
                       Bạn: “{activeVoice.lastUserText}”
                     </AppText>
                   ) : null}
-                  <AppText style={styles.primarySpeech} numberOfLines={2}>
+                  <AppText style={styles.primarySpeech} numberOfLines={3}>
                     {activeVoice.lastAnswerText}
+                  </AppText>
+                </>
+              ) : activeVoice?.lastUserText ? (
+                <>
+                  <AppText style={styles.userQuote} numberOfLines={1}>
+                    Bạn: “{activeVoice.lastUserText}”
+                  </AppText>
+                  <AppText style={styles.primarySpeech} numberOfLines={2}>
+                    Đang suy nghĩ câu trả lời...
                   </AppText>
                 </>
               ) : activeVoice ? (
@@ -392,6 +809,21 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 72,
   },
+  eyeSlot: {
+    width: 116,
+    height: 106,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  eyeListeningHalo: {
+    position: 'absolute',
+    width: 116,
+    height: 106,
+    borderRadius: 58,
+    backgroundColor: 'rgba(56, 189, 248, 0.20)',
+    borderWidth: 2,
+    borderColor: 'rgba(74, 222, 128, 0.65)',
+  },
   eyeWrap: {
     width: 112,
     height: 102,
@@ -399,11 +831,20 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(18, 107, 147, 0.25)',
     alignItems: 'center',
     justifyContent: 'center',
+    overflow: 'hidden',
   },
-  eyeWrapListening: {
-    backgroundColor: 'rgba(56, 189, 248, 0.24)',
-    borderWidth: 2,
-    borderColor: 'rgba(103, 232, 249, 0.55)',
+  eyeSocket: {
+    width: 96,
+    height: 86,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pupilLayer: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    width: 96,
+    height: 86,
   },
   mouthWrap: {
     height: 46,
@@ -411,18 +852,24 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   speakingMouth: {
-    width: 72,
-    height: 28,
-    borderRadius: 16,
+    width: 74,
+    height: 30,
+    borderRadius: 17,
     backgroundColor: '#67E8F9',
-    borderWidth: 2,
+    borderWidth: 2.5,
     borderColor: '#E0F2FE',
   },
   listeningMouth: {
-    width: 56,
+    width: 58,
     height: 10,
     borderRadius: 6,
-    backgroundColor: '#38BDF8',
+    backgroundColor: '#4ADE80',
+  },
+  thinkingMouth: {
+    width: 38,
+    height: 16,
+    borderRadius: 10,
+    backgroundColor: '#FCD34D',
   },
   bottomCard: {
     backgroundColor: colors.heroBlockBg,
@@ -446,6 +893,16 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  thinkingBadge: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: 'rgba(251, 191, 36, 0.18)',
+    borderWidth: 1,
+    borderColor: 'rgba(253, 230, 138, 0.45)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   waveWrap: {
     width: 56,
     height: 40,
@@ -456,11 +913,11 @@ const styles = StyleSheet.create({
   },
   dialogCopy: {
     flex: 1,
-    gap: 2,
+    gap: 3,
   },
   userQuote: {
     color: '#BAE6FD',
-    fontSize: 13,
+    fontSize: 13.5,
     fontWeight: '600',
   },
   primarySpeech: {

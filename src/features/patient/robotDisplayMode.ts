@@ -8,7 +8,12 @@ export type RobotDisplayMode =
   | 'idle_map'
   | 'robot_face';
 
-export type RobotFaceExpression = 'idle' | 'listening' | 'speaking' | 'happy';
+export type RobotFaceExpression =
+  | 'idle'
+  | 'listening'
+  | 'thinking'
+  | 'speaking'
+  | 'happy';
 
 export interface RobotDisplayModeInput {
   hasAuthOverlay: boolean;
@@ -33,7 +38,23 @@ export interface NavigationLegKeyInput {
 }
 
 export const VOICE_SPEAKING_WINDOW_MS = 12_000;
+export const MIN_VOICE_SPEAKING_WINDOW_MS = 4_200;
 const VOICE_FUTURE_SKEW_MS = 5_000;
+
+/**
+ * Ước lượng thời lượng nhép miệng tự nhiên theo độ dài câu trả lời tiếng Việt
+ * (~95ms/ký tự + đệm 1.8s), giới hạn trong [4.2s, 12s] để không nhép miệng quá lâu sau khi nói câu ngắn.
+ */
+export function computeVoiceSpeakingWindowMs(answerText?: string | null): number {
+  const len = typeof answerText === 'string' ? answerText.trim().length : 0;
+  if (len <= 0) {
+    return MIN_VOICE_SPEAKING_WINDOW_MS;
+  }
+  return Math.min(
+    VOICE_SPEAKING_WINDOW_MS,
+    Math.max(MIN_VOICE_SPEAKING_WINDOW_MS, Math.round(len * 95 + 1_800)),
+  );
+}
 
 function normalizeUpper(value?: string | null): string | null {
   if (typeof value !== 'string') return null;
@@ -162,7 +183,7 @@ export function resolveRobotDisplayMode(
 }
 
 /**
- * Biểu cảm khuôn mặt robot theo phiên giao tiếp giọng nói cơ bản.
+ * Biểu cảm khuôn mặt robot theo phiên giao tiếp giọng nói cơ bản và lời thoại bước INTERACT.
  */
 export function resolveRobotFaceExpression(
   activeVoice: ActiveVoiceInteractionSummary | null,
@@ -171,19 +192,48 @@ export function resolveRobotFaceExpression(
   if (!activeVoice) {
     return 'idle';
   }
+  // Honor playback completion already supplied by the existing API.
+  if (activeVoice.speechPlaybackCompleted === true) {
+    return activeVoice.lastIntentCode === 'ARRIVAL_SPEECH' || ['GREETING', 'FAREWELL'].includes(activeVoice.lastIntentCode ?? '') ? 'happy'
+      : activeVoice.status === 'COMPLETED' ? 'idle' : 'listening';
+  }
+  if (activeVoice.source === 'job_interact') {
+    if (activeVoice.lastAnswerText && activeVoice.lastCommandAt) {
+      const cmdMs = Date.parse(activeVoice.lastCommandAt);
+      const windowMs = computeVoiceSpeakingWindowMs(activeVoice.lastAnswerText);
+      if (
+        Number.isFinite(cmdMs) &&
+        cmdMs <= nowMs + VOICE_FUTURE_SKEW_MS &&
+        nowMs - cmdMs <= windowMs
+      ) {
+        return 'speaking';
+      }
+    }
+    return 'idle';
+  }
   const intent = activeVoice.lastIntentCode?.toUpperCase() ?? null;
   if (intent === 'GREETING' || intent === 'FAREWELL') {
     return 'happy';
   }
+  if (
+    activeVoice.latestCommandStatus?.toUpperCase() === 'RECEIVED' &&
+    !activeVoice.lastAnswerText
+  ) {
+    return 'thinking';
+  }
   if (activeVoice.lastAnswerText && activeVoice.lastCommandAt) {
     const cmdMs = Date.parse(activeVoice.lastCommandAt);
+    const windowMs = computeVoiceSpeakingWindowMs(activeVoice.lastAnswerText);
     if (
       Number.isFinite(cmdMs) &&
       cmdMs <= nowMs + VOICE_FUTURE_SKEW_MS &&
-      nowMs - cmdMs <= VOICE_SPEAKING_WINDOW_MS
+      nowMs - cmdMs <= windowMs
     ) {
       return 'speaking';
     }
+  }
+  if (activeVoice.status === 'COMPLETED') {
+    return 'idle';
   }
   return 'listening';
 }

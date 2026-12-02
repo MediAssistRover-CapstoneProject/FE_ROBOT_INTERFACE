@@ -9,6 +9,7 @@
 > **Phiên bản:** Expo SDK `^58.0.0` · React Native `0.88.0` · React `19.3.0` · TypeScript `~6.0.3` · Vitest `^3.2.4` · Backend HTTPS mặc định `https://mediassistrover.duckdns.org`.
 
 ### Tài liệu liên quan
+- [Tối ưu chữ và khẩu hình trong Robot App](docs/VOICE_REALTIME.md)
 - [Hướng dẫn cấu hình `.env` & chạy Expo Go trên Laptop / Điện thoại](docs/HUONG_DAN_CHAY_TREN_LAPTOP_VA_EXPO_GO.md)
 - [Hướng dẫn Delivery & Delivery Bridge](docs/DELIVERY_INTEGRATION.md)
 - [Tài liệu luồng nghiệp vụ & kiến trúc API](LUONG_NGHIEP_VU_ROBOT_INTERFACE.md) · [docs/LUONG_NGHIEP_VU_VA_KIEN_TRUC_API.md](docs/LUONG_NGHIEP_VU_VA_KIEN_TRUC_API.md)

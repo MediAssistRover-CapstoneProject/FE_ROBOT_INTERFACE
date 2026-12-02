@@ -16,8 +16,10 @@ import { AppText } from '../../components/ui';
 import { DraggableSosButton } from '../../components/DraggableSosButton';
 import { QrStaffCameraOverlay } from '../../components/QrStaffCameraOverlay';
 import { RobotFaceView } from './components/RobotFaceView';
+import { VoiceCaptionState } from './voiceCaptionState';
 import {
   buildNavigationLegKey,
+  computeVoiceSpeakingWindowMs,
   isNavigationGuidanceActive,
   resolveRobotDisplayMode,
   resolveRobotFaceExpression,
@@ -41,6 +43,7 @@ import {
   resolveClinicalRoomStyle,
 } from '../../components/map/mapPalette';
 import { apiClient, robotApiService } from '../../services/api';
+import { getServerNowMs } from '../../services/api/serverClock';
 import { resolveSosLocationFromRuntime } from '../emergency/sosPoseValidation';
 import {
   computeGuidance,
@@ -136,6 +139,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [selectedJobStepId, setSelectedJobStepId] = useState<string | null>(null);
   const [selectedStepType, setSelectedStepType] = useState<string | null>(null);
+  const [selectedStepCode, setSelectedStepCode] = useState<string | null>(null);
   const [robotStatus, setRobotStatus] = useState<string>('IDLE');
   const [arrivedLegKey, setArrivedLegKey] = useState<string | null>(null);
   const arrivedLegKeyRef = useRef<string | null>(null);
@@ -162,8 +166,14 @@ export function PatientHubScreen({ route, navigation }: Props) {
 
   // 3b. Giao diện khuôn mặt robot khi giao tiếp cơ bản / nhàn rỗi (ẩn ngay khi vào luồng chỉ đường)
   const [activeVoice, setActiveVoice] = useState<ActiveVoiceInteractionSummary | null>(null);
+  const voiceCaptionStateRef = useRef(new VoiceCaptionState());
+  const activeVoiceRef = useRef<ActiveVoiceInteractionSummary | null>(null);
+  activeVoiceRef.current = activeVoice;
+  const [faceClockNowMs, setFaceClockNowMs] = useState<number>(() => getServerNowMs());
   const [mqttConnected, setMqttConnected] = useState<boolean>(true);
   const [manualMapInIdle, setManualMapInIdle] = useState<boolean>(false);
+  const manualMapInIdleRef = useRef<boolean>(false);
+  manualMapInIdleRef.current = manualMapInIdle;
   const [inspectedRoomKey, setInspectedRoomKey] = useState<string | null>(null);
   const [sosNoticeBanner, setSosNoticeBanner] = useState<string | null>(null);
   const lastSosReturnAtRef = useRef<number | null>(null);
@@ -218,13 +228,11 @@ export function PatientHubScreen({ route, navigation }: Props) {
 
   const streamControllerRef = useRef<RobotRealtimeStreamController | null>(null);
   const seedSnapshotRef = useRef<RobotSnapshotSummary | null>(null);
-  const secondaryInFlightRef = useRef<{ guidance: boolean; voice: boolean }>({
+  const secondaryInFlightRef = useRef<{ guidance: boolean }>({
     guidance: false,
-    voice: false,
   });
-  const secondaryFetchedAtRef = useRef<{ guidanceAt: number; voiceAt: number }>({
+  const secondaryFetchedAtRef = useRef<{ guidanceAt: number }>({
     guidanceAt: 0,
-    voiceAt: 0,
   });
   const prevOverlayOpenRef = useRef<boolean>(false);
 
@@ -378,6 +386,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
       setActiveJobId(nextJobId);
       setSelectedJobStepId(nextStepId);
       setSelectedStepType(nextStepType);
+      setSelectedStepCode(snap.selectedStepCode ?? null);
       setRobotStatus(nextRobotStatus);
       setMqttConnected(Boolean(snap.mqttConnected));
 
@@ -598,6 +607,8 @@ export function PatientHubScreen({ route, navigation }: Props) {
         hasArrivedAtDestination: snapArrived,
       });
       if (snapNavigating) {
+        voiceCaptionStateRef.current.hide();
+        activeVoiceRef.current = null;
         setActiveVoice(null);
       }
 
@@ -721,44 +732,6 @@ export function PatientHubScreen({ route, navigation }: Props) {
         });
     }
 
-    const snapArrived = Boolean(
-      (reqLegKey && arrivedLegKeyRef.current === reqLegKey) ||
-        snap.backendGuidance?.state === 'ARRIVED',
-    );
-    const snapNavigating = isNavigationGuidanceActive({
-      hasPlannedPath: hasPlanPoints,
-      guidance:
-        snap.backendGuidance && snap.backendGuidance.state !== 'IDLE'
-          ? snap.backendGuidance
-          : null,
-      selectedStepType: snap.selectedStepType ?? null,
-      robotStatus: snap.status,
-      hasArrivedAtDestination: snapArrived,
-    });
-    if (
-      !snapNavigating &&
-      !secondaryInFlightRef.current.voice &&
-      now - secondaryFetchedAtRef.current.voiceAt >= 4_000
-    ) {
-      secondaryInFlightRef.current.voice = true;
-      secondaryFetchedAtRef.current.voiceAt = now;
-      void robotMapService
-        .loadActiveVoiceInteraction(snap.robotId)
-        .then((voice) => {
-          if (!mountedRef.current) return;
-          setActiveVoice(voice);
-          if (voice) {
-            lastVoiceInteractionIdRef.current = voice.voiceInteractionId;
-            setManualMapInIdle(false);
-          } else {
-            lastVoiceInteractionIdRef.current = null;
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          secondaryInFlightRef.current.voice = false;
-        });
-    }
   }, []);
 
   const applyCoordinatedStreamStateRef = useRef<
@@ -1052,6 +1025,99 @@ export function PatientHubScreen({ route, navigation }: Props) {
     wasNavigatingRef.current = isNavigationActive;
   }, [isNavigationActive]);
 
+  // Voice sync over existing APIs: start-to-start cadence, one flight, parallel reads.
+  useEffect(() => {
+    if (!isFocused || !isAppActive || !watchedRobotId || isNavigationActive || activeAuthOverlay !== null) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let controller: AbortController | null = null;
+    let failures = 0;
+    const same = (a: ActiveVoiceInteractionSummary | null, b: ActiveVoiceInteractionSummary | null) =>
+      a === b || JSON.stringify(a) === JSON.stringify(b);
+    voiceCaptionStateRef.current.bindRobot(watchedRobotId);
+    const apply = (candidate: ActiveVoiceInteractionSummary | null) => {
+      if (cancelled || !mountedRef.current) return;
+      const current = activeVoiceRef.current;
+      const voice = voiceCaptionStateRef.current.update(candidate, Date.now());
+      if (!same(current, voice)) {
+        activeVoiceRef.current = voice;
+        setActiveVoice(voice);
+        setFaceClockNowMs(getServerNowMs());
+      }
+      if (voice?.status === 'ACTIVE') {
+        lastVoiceInteractionIdRef.current = voice.voiceInteractionId;
+        if (manualMapInIdleRef.current) setManualMapInIdle(false);
+      } else if (!voice) lastVoiceInteractionIdRef.current = null;
+    };
+    const poll = async () => {
+      if (cancelled) return;
+      const started = Date.now();
+      const stepUpper = selectedStepType?.trim().toUpperCase();
+      const expectsJobSpeech = stepUpper === 'INTERACT' && Boolean(activeJobId);
+      controller = new AbortController();
+      const deadline = setTimeout(() => controller?.abort(), 2_500);
+      try {
+        const hint = activeVoiceRef.current;
+        const voicePromise = robotMapService.loadActiveVoiceInteraction(watchedRobotId, {
+          includeRecentCompletedMs: 5_500, signal: controller.signal, throwOnError: true,
+          commandHint: !expectsJobSpeech && hint?.source !== 'job_interact' && hint?.status === 'ACTIVE' ? hint : null,
+          onUpdate: (voice) => {
+            // A hot detail response must not resurrect a previous turn.
+            if (!expectsJobSpeech && activeVoiceRef.current?.latestCommandId === voice.latestCommandId) apply(voice);
+          },
+        });
+        const jobPromise = stepUpper === 'INTERACT' && activeJobId
+          ? robotMapService.loadActiveJobInteractSpeech({
+              jobId: activeJobId, selectedJobStepId, selectedStepCode,
+              robotId: watchedRobotId, signal: controller.signal, throwOnError: true,
+            }) : Promise.resolve(null);
+        // Job speech has deterministic priority. Never publish an empty voice
+        // response while the job request is still pending (the flash in the video).
+        const results = await Promise.allSettled([
+          jobPromise.then((voice) => { if (voice) apply(voice); return voice; }),
+          voicePromise.then((voice) => { if (voice && !expectsJobSpeech) apply(voice); return voice; }),
+        ]);
+        if (cancelled) return;
+        const jobResult = results[0];
+        const voiceResult = results[1];
+        if (jobResult?.status === 'fulfilled' && jobResult.value) {
+          apply(jobResult.value);
+        } else if (expectsJobSpeech && jobResult?.status === 'rejected') {
+          // An unavailable job endpoint is not proof the announcement is gone.
+        } else if (voiceResult?.status === 'fulfilled') {
+          apply(voiceResult.value);
+        }
+        if (results.some((result) => result.status === 'rejected')) throw new Error('Voice poll incomplete');
+        failures = 0;
+      } catch {
+        // Preserve the last caption on transient failure; never flash the default greeting.
+        failures += 1;
+      } finally { clearTimeout(deadline); }
+      if (cancelled) return;
+      const active = activeVoiceRef.current !== null || stepUpper === 'INTERACT';
+      const cadence = failures ? Math.min(5_000, 500 * 2 ** Math.min(failures, 3))
+        : active ? 250 : manualMapInIdleRef.current ? 1_500 : 700;
+      timer = setTimeout(() => { void poll(); }, Math.max(50, cadence - (Date.now() - started)));
+    };
+    void poll();
+    return () => { cancelled = true; if (timer) clearTimeout(timer); controller?.abort(); };
+  }, [activeAuthOverlay, activeJobId, isAppActive, isFocused, isNavigationActive, selectedJobStepId, selectedStepCode, selectedStepType, watchedRobotId]);
+
+  // One expiry timer, rather than re-rendering the entire hub every 100/500ms.
+  // Playback completion supplied by the existing API takes effect on receipt.
+  useEffect(() => {
+    if (!activeVoice || isNavigationActive || !isAppActive || !isFocused) return;
+    const now = getServerNowMs();
+    setFaceClockNowMs(now);
+    if (activeVoice.speechPlaybackCompleted || !activeVoice.lastCommandAt || !activeVoice.lastAnswerText) return;
+    const started = Date.parse(activeVoice.lastCommandAt);
+    if (!Number.isFinite(started) || started > now + 5_000) return;
+    const expires = started + computeVoiceSpeakingWindowMs(activeVoice.lastAnswerText);
+    if (expires <= now) return;
+    const timer = setTimeout(() => setFaceClockNowMs(getServerNowMs()), expires - now + 1);
+    return () => clearTimeout(timer);
+  }, [activeVoice, isNavigationActive, isAppActive, isFocused]);
+
   const displayMode = resolveRobotDisplayMode({
     hasAuthOverlay: activeAuthOverlay !== null,
     hasPlannedPath: Boolean(plannedPath),
@@ -1065,7 +1131,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
     manualMapPreference: manualMapInIdle,
   });
 
-  const faceExpression = resolveRobotFaceExpression(activeVoice);
+  const faceExpression = resolveRobotFaceExpression(activeVoice, faceClockNowMs);
 
   // Nút SOS hình tròn nổi (kéo thả tự do trên màn hình)
   const handleEmergencySos = useCallback(() => {
