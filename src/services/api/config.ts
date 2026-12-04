@@ -30,7 +30,9 @@ export const DEFAULT_ROBOT_ID =
   process.env.EXPO_PUBLIC_ROBOT_ID?.trim() || '';
 
 export const DEFAULT_DEVICE_SECRET =
-  process.env.EXPO_PUBLIC_ROBOT_SECRET || '6rGL6RPV9VgbVZfmcHXmA2uz-oST8speM1bO1eI1ozg';
+  process.env.EXPO_PUBLIC_CI_PREVIEW === 'true'
+    ? ''
+    : process.env.EXPO_PUBLIC_ROBOT_SECRET || '6rGL6RPV9VgbVZfmcHXmA2uz-oST8speM1bO1eI1ozg';
 
 export const DEFAULT_DEVICE_TOKEN =
   process.env.EXPO_PUBLIC_DEVICE_TOKEN?.trim() || '';

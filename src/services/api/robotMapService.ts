@@ -775,6 +775,8 @@ class RobotMapService {
    * Lấy token đọc dữ liệu hệ thống (viewer/admin) với single-flight dedup và backoff khi lỗi
    */
   public async getViewerToken(): Promise<string | null> {
+    if (process.env.EXPO_PUBLIC_CI_PREVIEW === 'true') return null;
+
     const now = Date.now();
     if (cachedViewerToken && tokenExpiresAt > now + 60_000) {
       return cachedViewerToken;
