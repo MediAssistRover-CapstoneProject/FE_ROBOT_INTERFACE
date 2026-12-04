@@ -1,0 +1,80 @@
+name: Robot interface Android CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, ci/android-build]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: Check and build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CI: 'true'
+      EXPO_NO_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Run project checks
+        run: npm run check:delivery
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Generate Android project
+        run: npx --no-install expo prebuild --platform android --no-install
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      - name: Build standalone ARM64 APK
+        working-directory: android
+        env:
+          EXPO_PUBLIC_CI_PREVIEW: 'true'
+          EXPO_PUBLIC_USE_MOCK: 'true'
+        run: ./gradlew --no-daemon --max-workers=2 :app:assembleRelease -PreactNativeArchitectures=arm64-v8a
+
+      - name: Verify and stage APK
+        run: |
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          test -s "$apk"
+          apksigner="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          "$apksigner" verify "$apk"
+          unzip -p "$apk" assets/index.android.bundle > "$RUNNER_TEMP/android.bundle"
+          test -s "$RUNNER_TEMP/android.bundle"
+          node tools/verify-ci-preview-bundle.mjs "$RUNNER_TEMP/android.bundle"
+          mkdir -p artifacts
+          cp "$apk" artifacts/mediassist-robot-interface-android-preview.apk
+          cd artifacts
+          sha256sum mediassist-robot-interface-android-preview.apk > SHA256SUMS
+
+      - name: Deliver APK as a workflow artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: mediassist-robot-interface-android-preview-${{ github.run_number }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14
