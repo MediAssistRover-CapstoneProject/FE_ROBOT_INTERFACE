@@ -1,7 +1,7 @@
 const cachePrefix = "mediassist-robot-";
-const cacheName = "mediassist-robot-7328b1450e0e98";
+const cacheName = "mediassist-robot-ef3e58353db0ce";
 const shell = new URL('./', self.registration.scope);
-const staticFiles = ["./", "./manifest.webmanifest", "./pwa-icon-180.png", "./pwa-icon-192.png", "./pwa-icon-512.png", "/FE_ROBOT_INTERFACE/_expo/static/js/web/index-f266ce5b856b54ddcbec58cc314c2f2e.js", "./pwa-register.js"].map(path => new URL(path, shell).href);
+const staticFiles = ["./", "./manifest.webmanifest", "./pwa-icon-180.png", "./pwa-icon-192.png", "./pwa-icon-512.png", "/FE_ROBOT_INTERFACE/_expo/static/js/web/index-2613688246ece14c3d107a748e6bfdda.js", "./pwa-register.js"].map(path => new URL(path, shell).href);
 
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(cacheName).then(cache => cache.addAll(staticFiles)));
