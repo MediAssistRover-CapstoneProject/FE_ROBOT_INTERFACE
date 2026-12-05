@@ -10,7 +10,7 @@ Mặc định ứng dụng kết nối trực tiếp đến **Backend Local** tr
 EXPO_PUBLIC_USE_MOCK=false
 EXPO_PUBLIC_ROBOT_API_URL=http://localhost:8080
 EXPO_PUBLIC_ROBOT_CODE=ROBOT_MAR_01
-EXPO_PUBLIC_ROBOT_SECRET=6rGL6RPV9VgbVZfmcHXmA2uz-oST8speM1bO1eI1ozg
+EXPO_PUBLIC_ROBOT_SECRET=<device-secret>
 EXPO_PUBLIC_ROBOT_ID=278e1751-36cd-4e24-bb1d-1c151b2396db
 ```
 

@@ -1,3 +1,4 @@
+import { legacyViewerLogin, requiresBrowserPairing } from './kioskDefaults';
 import {
   MapResponse,
   ZoneDto,
@@ -10,7 +11,7 @@ import {
   parseFiniteCoord,
   parseFiniteYaw,
 } from '../../features/navigation/poseInterpolation';
-import { DEFAULT_ROBOT_CODE, generateUuid } from './config';
+import { DEFAULT_ROBOT_CODE, getConfiguredRobotId, generateUuid } from './config';
 import { apiClient, parseDeviceJwtClaims } from './client';
 import { robotApiService } from './robotApiService';
 import {
@@ -285,6 +286,7 @@ const VIEWER_LOGIN_COOLDOWN_MS = 20_000;
 const ROBOT_LOOKUP_COOLDOWN_MS = 30_000;
 
 let cachedViewerToken: string | null = null;
+let viewerRefreshToken: string | null = null;
 let cachedViewerAccountId: string | null = null;
 let tokenExpiresAt = 0;
 let viewerTokenPromise: Promise<string | null> | null = null;
@@ -758,6 +760,7 @@ class RobotMapService {
    */
   public resetViewerCache() {
     cachedViewerToken = null;
+    viewerRefreshToken = null;
     cachedViewerAccountId = null;
     tokenExpiresAt = 0;
     viewerTokenPromise = null;
@@ -774,6 +777,36 @@ class RobotMapService {
   /**
    * Lấy token đọc dữ liệu hệ thống (viewer/admin) với single-flight dedup và backoff khi lỗi
    */
+  private applyViewerSession(data: { accessToken?: string; refreshToken?: string; accessTokenExpiresAt?: string }) {
+    if (!data.accessToken) throw new Error('Máy chủ chưa cấp phiên đăng nhập.');
+    const claims = parseDeviceJwtClaims(data.accessToken);
+    tokenExpiresAt = (claims?.exp ? claims.exp * 1000 : Date.parse(data.accessTokenExpiresAt || '')) || Date.now() + 3600000;
+    cachedViewerToken = data.accessToken;
+    if (data.refreshToken) viewerRefreshToken = data.refreshToken;
+    cachedViewerAccountId = null;
+    viewerLoginCooldownUntil = 0;
+    return cachedViewerToken;
+  }
+
+  public async signInViewer(username: string, password: string, robotId: string): Promise<void> {
+    this.resetViewerCache();
+    const res = await fetch(`${REMOTE_API_BASE}/auth/login`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password, deviceInfo: 'RobotScreen-LiveMonitor' }),
+    });
+    if (!res.ok) throw new Error('Đăng nhập tài khoản vận hành thất bại. Kiểm tra tài khoản và mật khẩu.');
+    const data = await res.json();
+    if (data.mustChangePassword) throw new Error('Hãy đổi mật khẩu tạm trên Mobile Staff trước khi ghép robot.');
+    if (!data.refreshToken) throw new Error('Máy chủ chưa cấp phiên vận hành đầy đủ.');
+    const snapshot = await fetch(`${REMOTE_API_BASE}/robots/${encodeURIComponent(robotId)}/snapshot`, {
+      headers: { Authorization: `Bearer ${data.accessToken}` },
+    });
+    if (!snapshot.ok) throw new Error('Tài khoản chưa đọc được trạng thái của robot đã chọn. Kiểm tra quyền truy cập trên máy chủ.');
+    this.applyViewerSession(data);
+    cachedActiveRobotId = robotId;
+    hasResolvedRobotId = true;
+  }
+
   public async getViewerToken(): Promise<string | null> {
     if (process.env.EXPO_PUBLIC_CI_PREVIEW === 'true') return null;
 
@@ -790,31 +823,29 @@ class RobotMapService {
       return viewerTokenPromise;
     }
 
+    const login = legacyViewerLogin();
+    if (!login && !viewerRefreshToken) return null;
     viewerTokenPromise = (async () => {
       try {
-        const res = await fetch(`${REMOTE_API_BASE}/auth/login`, {
+        const refresh = requiresBrowserPairing && viewerRefreshToken;
+        const res = await fetch(`${REMOTE_API_BASE}/auth/${refresh ? 'refresh' : 'login'}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            username: 'admin',
-            password: '1234567891011',
+            ...(refresh ? { refreshToken: refresh } : login),
             deviceInfo: 'RobotScreen-LiveMonitor',
           }),
         });
         if (res.ok) {
           const data = await res.json();
           if (data?.accessToken) {
-            const claims = parseDeviceJwtClaims(String(data.accessToken));
-            const expMs =
-              typeof claims?.exp === 'number'
-                ? claims.exp * 1000
-                : Date.now() + 3600 * 1000;
-            cachedViewerToken = String(data.accessToken);
-            cachedViewerAccountId = null;
-            tokenExpiresAt = expMs;
-            viewerLoginCooldownUntil = 0;
-            return cachedViewerToken;
+            return this.applyViewerSession(data);
           }
+        }
+        if (refresh && (res.status === 401 || res.status === 403)) {
+          this.resetViewerCache();
+          window.location.reload();
+          return null;
         }
         viewerLoginCooldownUntil = Date.now() + VIEWER_LOGIN_COOLDOWN_MS;
       } catch {
@@ -896,7 +927,7 @@ class RobotMapService {
     let liveSessionMapId: string | null = null;
     let initialSnapshot: RobotSnapshotSummary | null = null;
 
-    const configuredRobotId = (process.env.EXPO_PUBLIC_ROBOT_ID || '').trim() || apiClient.getRobotId();
+    const configuredRobotId = getConfiguredRobotId() || apiClient.getRobotId();
     if (configuredRobotId) {
       cachedActiveRobotId = configuredRobotId;
     }
@@ -1073,7 +1104,7 @@ class RobotMapService {
    * Nhận diện ID robot theo cấu hình (chỉ khớp đúng robotCode/robotId, tuyệt đối không fallback sang robot đầu tiên list[0])
    */
   public async resolveActiveRobotId(existingToken?: string | null): Promise<string> {
-    const configuredRobotId = (process.env.EXPO_PUBLIC_ROBOT_ID || '').trim() || apiClient.getRobotId();
+    const configuredRobotId = getConfiguredRobotId() || apiClient.getRobotId();
     if (configuredRobotId) {
       cachedActiveRobotId = configuredRobotId;
       hasResolvedRobotId = true;
@@ -1109,7 +1140,7 @@ class RobotMapService {
   }
 
   public getCachedActiveRobotId(): string {
-    return (process.env.EXPO_PUBLIC_ROBOT_ID || '').trim() || apiClient.getRobotId() || cachedActiveRobotId;
+    return getConfiguredRobotId() || apiClient.getRobotId() || cachedActiveRobotId;
   }
 
   public async invalidateViewerTokenIfUnauthorized(): Promise<void> {

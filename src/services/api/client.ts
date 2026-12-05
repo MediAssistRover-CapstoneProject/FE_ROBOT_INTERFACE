@@ -59,6 +59,7 @@ export function parseDeviceJwtClaims(token: string): DeviceJwtClaims | null {
 }
 
 class ApiClient {
+  private pairedDevice: { code: string; secret: string } | null = null;
   private baseUrl: string = API_BASE_URL;
   private token: string | null = null;
   private robotId: string | null = null;
@@ -104,7 +105,7 @@ class ApiClient {
   }
 
   public getRobotId(): string | null {
-    return this.robotId || DEFAULT_ROBOT_ID || (process.env.EXPO_PUBLIC_ROBOT_ID as string) || null;
+    return this.robotId || DEFAULT_ROBOT_ID || null;
   }
 
   public getLastAuthError(): string | null {
@@ -125,6 +126,18 @@ class ApiClient {
     this.activeTokenRefresh = null;
   }
 
+  public async pairDevice(code: string, secret: string): Promise<void> {
+    this.clearToken();
+    this.robotId = null;
+    this.pairedDevice = null;
+    const token = await this.ensureDeviceToken(code, secret);
+    if (!token || !this.robotId) {
+      this.clearToken();
+      throw new Error('Chưa ghép được robot. Kiểm tra mã robot, khóa thiết bị và kết nối mạng.');
+    }
+    this.pairedDevice = { code, secret };
+  }
+
   private isCachedTokenFresh(bufferMs = TOKEN_REFRESH_BUFFER_MS): boolean {
     return Boolean(this.token && this.tokenExpiresAt > getServerNowMs() + bufferMs);
   }
@@ -134,8 +147,8 @@ class ApiClient {
    * (e.g. when returning to foreground after tablet sleep).
    */
   public async refreshDeviceTokenIfNeeded(
-    robotCode = DEFAULT_ROBOT_CODE,
-    deviceSecret = DEFAULT_DEVICE_SECRET,
+    robotCode = this.pairedDevice?.code ?? DEFAULT_ROBOT_CODE,
+    deviceSecret = this.pairedDevice?.secret ?? DEFAULT_DEVICE_SECRET,
   ): Promise<string | null> {
     if (this.isCachedTokenFresh(TOKEN_REFRESH_BUFFER_MS)) {
       return this.token;
@@ -149,8 +162,8 @@ class ApiClient {
    * while tracking active waiters so one caller's AbortSignal does not cancel others.
    */
   public async ensureDeviceToken(
-    robotCode = DEFAULT_ROBOT_CODE,
-    deviceSecret = DEFAULT_DEVICE_SECRET,
+    robotCode = this.pairedDevice?.code ?? DEFAULT_ROBOT_CODE,
+    deviceSecret = this.pairedDevice?.secret ?? DEFAULT_DEVICE_SECRET,
     signal?: AbortSignal,
     timeoutMs = 10_000,
   ): Promise<string | null> {

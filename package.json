@@ -9,6 +9,7 @@
     "android": "expo start --go --android",
     "ios": "expo start --go --ios",
     "web": "expo start --web",
+    "build:web": "expo export --platform web --output-dir dist --max-workers 2",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "doctor": "npx expo-doctor",

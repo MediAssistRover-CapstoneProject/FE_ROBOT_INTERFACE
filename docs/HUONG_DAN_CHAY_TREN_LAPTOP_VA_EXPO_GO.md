@@ -30,7 +30,7 @@ Tài liệu này giải thích **vì sao bạn của bạn pull code về chạy
    - Nếu dùng token dán tay thì token chỉ có hiệu lực khoảng **1 giờ** (ví dụ token `mar-v1` dùng trước đó đã hết hạn lúc `17:05:40 +07:00` ngày `15/11/2026`). Khi token hết hạn, app sẽ tự gọi lại `POST /api/v1/pi/auth/token` bằng `EXPO_PUBLIC_ROBOT_CODE` + `EXPO_PUBLIC_ROBOT_SECRET`; nếu `EXPO_PUBLIC_ROBOT_SECRET` không khớp secret thật của `mar-v1` trên BE thì vẫn báo lỗi `401`.
 
 4. **Tài khoản Viewer đọc bản đồ trong `robotMapService.ts`:**
-   - [src/services/api/robotMapService.ts](../src/services/api/robotMapService.ts) gọi `POST https://mediassistrover.duckdns.org/api/v1/auth/login` (mặc định tài khoản `admin` / `1234567891011`) để tải map và snapshot robot `0e3f1083-2546-4f45-8004-5eda5cb75a6f`. Máy điện thoại phải ra được Internet tới `mediassistrover.duckdns.org` và tài khoản này phải còn hoạt động trên server.
+   - [src/services/api/robotMapService.ts](../src/services/api/robotMapService.ts) gọi `POST https://mediassistrover.duckdns.org/api/v1/auth/login` (EXPO_PUBLIC_VIEWER_USERNAME / EXPO_PUBLIC_VIEWER_PASSWORD) để tải map và snapshot robot `0e3f1083-2546-4f45-8004-5eda5cb75a6f`. Máy điện thoại phải ra được Internet tới `mediassistrover.duckdns.org` và tài khoản này phải còn hoạt động trên server.
 
 ---
 

@@ -281,7 +281,7 @@ File `D:\Robot app\.env` đã được thiết lập:
 ```dotenv
 EXPO_PUBLIC_ROBOT_API_URL=http://localhost:8080
 EXPO_PUBLIC_ROBOT_CODE=ROBOT_MAR_01
-EXPO_PUBLIC_ROBOT_SECRET=6rGL6RPV9VgbVZfmcHXmA2uz-oST8speM1bO1eI1ozg
+EXPO_PUBLIC_ROBOT_SECRET=<device-secret>
 EXPO_PUBLIC_USE_MOCK=false
 ```
 

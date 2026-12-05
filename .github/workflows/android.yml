@@ -50,6 +50,13 @@ jobs:
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
 
+      - name: Set synthetic credentials for the public preview check
+        shell: bash
+        run: |
+          for key in EXPO_PUBLIC_ROBOT_SECRET EXPO_PUBLIC_DEVICE_TOKEN EXPO_PUBLIC_VIEWER_USERNAME EXPO_PUBLIC_VIEWER_PASSWORD; do
+            echo "$key=preview-canary-$key" >> "$GITHUB_ENV"
+          done
+
       - name: Build standalone ARM64 APK
         working-directory: android
         env:
