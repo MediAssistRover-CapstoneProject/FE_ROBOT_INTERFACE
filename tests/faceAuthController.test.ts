@@ -19,6 +19,8 @@ import type {
   RobotSnapshotSummary,
 } from '../src/services/api/robotMapService';
 import { recordServerTime, resetServerClock } from '../src/services/api/serverClock';
+import { deliverySosInstruction, isDeliverySosStep, qrRejectionText } from '../src/features/logistics/deliverySosHandover';
+import { parseRejectedAuthAttempt, sameScanWindow } from '../src/features/logistics/authScanFeedback';
 import type {
   FaceVerifyResponse,
   StaffFaceScanWindow,
@@ -64,6 +66,42 @@ function makeSnapshot(overrides: Partial<RobotSnapshotSummary> = {}): RobotSnaps
 }
 
 describe('resolveAuthenticateOverlayForSnapshot & shouldOpenAuthOverlay', () => {
+  it('binds a rejection to its job, step, method and scan session', () => {
+    const raw = { jobId: JOB_ID, jobStepId: RECEIVER_STEP_ID, sessionId: RECEIVER_SESSION_ID,
+      method: 'FACE_VERIFICATION', reason: 'NO_FACE', attemptNo: 2 };
+    const attempt = parseRejectedAuthAttempt(raw);
+    expect(attempt).toEqual(raw);
+    expect(sameScanWindow(attempt, JOB_ID, RECEIVER_STEP_ID, RECEIVER_SESSION_ID, 'FACE_VERIFICATION')).toBe(true);
+    expect(sameScanWindow(attempt, OTHER_JOB_ID, RECEIVER_STEP_ID, RECEIVER_SESSION_ID, 'FACE_VERIFICATION')).toBe(false);
+    expect(sameScanWindow(attempt, JOB_ID, SENDER_STEP_ID, RECEIVER_SESSION_ID, 'FACE_VERIFICATION')).toBe(false);
+    expect(sameScanWindow(attempt, JOB_ID, RECEIVER_STEP_ID, SESSION_ID, 'FACE_VERIFICATION')).toBe(false);
+    expect(sameScanWindow(attempt, JOB_ID, RECEIVER_STEP_ID, RECEIVER_SESSION_ID, 'QR_CODE')).toBe(false);
+    for (const invalid of [null, {}, { ...raw, attemptNo: 0 }, { ...raw, reason: '' }, { ...raw, sessionId: '' }]) {
+      expect(parseRejectedAuthAttempt(invalid)).toBeNull();
+    }
+  });
+  it('keeps the normal QR and face windows closed during SOS staff authentication', async () => {
+    const deps = { handledStepIds: new Set<string>(), handledSessionKeys: new Set<string>(),
+      checkJobStepStatus: vi.fn(), getQrWindow: vi.fn(), getFaceWindow: vi.fn() };
+    expect(await resolveAuthenticateOverlayForSnapshot(makeSnapshot({ selectedStepCode: 'AUTH_SOS' }), deps)).toBeNull();
+    expect(deps.getQrWindow).not.toHaveBeenCalled();
+    expect(deps.getFaceWindow).not.toHaveBeenCalled();
+  });
+
+  it('uses the active SOS step for prompts and server evidence for recovery, including after the last job step', () => {
+    const snapshot = { jobId: JOB_ID, robotId: ROBOT_ID, currentStepCode: 'AUTH_SOS',
+      currentStepExpiresAt: null, endpointName: null, status: 'AWAITING_SOS_HANDOVER' };
+    expect(isDeliverySosStep('AUTH_RECEIVER')).toBe(false);
+    expect(isDeliverySosStep('BUTTON_SOS')).toBe(false);
+    expect(deliverySosInstruction(null, 'AUTH_RECEIVER')).toBeNull();
+    expect(deliverySosInstruction(snapshot, null)).toContain('mã QR');
+    expect(deliverySosInstruction({ ...snapshot, status: 'WAITING_FOR_LOCALIZATION' }, 'MOVE_SOS')).toContain('xác định lại vị trí');
+    expect(deliverySosInstruction(null, 'VERIFY_SOS')).toContain('Kiểm tra');
+    expect(deliverySosInstruction({ ...snapshot, currentStepCode: null, status: 'RECOVERED_AT_SOS' }, null)).toContain('Đã thu hồi');
+    expect(qrRejectionText('STAFF_QR_NOT_ACCEPTED')).toContain('không hợp lệ');
+    expect(qrRejectionText('Staff phone QR expired')).toContain('hết hạn');
+    expect(qrRejectionText(null)).toBeNull();
+  });
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-11-19T10:00:00.000Z'));

@@ -6,6 +6,9 @@ import { apiClient, robotApiService } from '../services/api';
 import { robotMapService } from '../services/api/robotMapService';
 import { getServerNowMs } from '../services/api/serverClock';
 import { RobotAuthCameraView } from './RobotAuthCameraView';
+import { qrRejectionText } from '../features/logistics/deliverySosHandover';
+import type { RejectedAuthAttempt } from '../features/logistics/authScanFeedback';
+import { useRejectedAuthAttempt } from '../features/logistics/useRejectedAuthAttempt';
 import { useDeliveryLiveCamera } from '../features/logistics/useDeliveryLiveCamera';
 import { playSuccessTing } from '../utils/playSuccessTing';
 import { colors, radii, spacing } from '../theme';
@@ -22,7 +25,7 @@ interface QrStaffCameraOverlayProps {
   onDismiss: (stepId: string | null) => void;
 }
 
-const VERIFY_POLL_MS = 900;
+const VERIFY_POLL_MS = 1500;
 const SUCCESS_DISPLAY_MS = 1_800;
 
 export function QrStaffCameraOverlay({
@@ -37,6 +40,9 @@ export function QrStaffCameraOverlay({
   onDismiss,
 }: QrStaffCameraOverlayProps) {
   const [phase, setPhase] = useState<'scanning' | 'success'>('scanning');
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [challengeId, setChallengeId] = useState<string | null>(null);
+  const [lastAttempt, setLastAttempt] = useState<RejectedAuthAttempt | null>(null);
   const [effectiveExpiresAt, setEffectiveExpiresAt] = useState<string | null>(expiresAt ?? null);
   const [remainingSec, setRemainingSec] = useState<number | null>(null);
   const [resolvedJobRobotId, setResolvedJobRobotId] = useState<string | null>(robotId ?? null);
@@ -102,6 +108,7 @@ export function QrStaffCameraOverlay({
 
   const isExpired = remainingSec === 0;
   const shouldStreamCamera = phase === 'scanning' && active && Boolean(jobId) && !isExpired;
+  const attempt = useRejectedAuthAttempt(jobId, authJobStepId, challengeId, 'QR_CODE', shouldStreamCamera, lastAttempt);
   const effectiveRobotId = robotId || resolvedJobRobotId || apiClient.getRobotId() || null;
 
   const {
@@ -128,8 +135,13 @@ export function QrStaffCameraOverlay({
       if (cancelled || inFlight) return;
       inFlight = true;
       try {
-        const activeWindow = await robotApiService.getStaffQrScanWindow(jobId);
+        const [activeWindow, stepResult] = await Promise.all([
+          robotApiService.getStaffQrScanWindow(jobId),
+          robotMapService.checkJobQrStepStatus(jobId, authJobStepId),
+        ]);
         if (cancelled) return;
+        const sameStep = !!authJobStepId && activeWindow?.authJobStepId.toLowerCase() === authJobStepId.toLowerCase();
+        setChallengeId(sameStep ? activeWindow?.challengeId ?? null : null);
 
         if (
           activeWindow?.expiresAt &&
@@ -150,9 +162,17 @@ export function QrStaffCameraOverlay({
           (authJobStepId !== null &&
             activeWindow.authJobStepId.toLowerCase() !== authJobStepId.toLowerCase());
 
-        if (challengeMoved || isExpired) {
-          const stepResult = await robotMapService.checkJobQrStepStatus(jobId, authJobStepId);
-          if (cancelled) return;
+        if (stepResult && authJobStepId && stepResult.authJobStepId === authJobStepId &&
+            (stepResult.selectedJobStepId === authJobStepId || (!stepResult.selectedJobStepId && sameStep)) &&
+            stepResult.stepStatus === 'RUNNING' &&
+            (!stepResult.authMethod || stepResult.authMethod === 'QR_CODE')) {
+          setFeedback(qrRejectionText(stepResult.verificationReason));
+          setLastAttempt(stepResult.lastRejectedAuthAttempt ?? null);
+        } else {
+          setFeedback(null);
+          setLastAttempt(null);
+        }
+        if (challengeMoved || isExpired || stepResult?.verified) {
 
           if (stepResult?.robotId) {
             setResolvedJobRobotId((prev) => prev || stepResult.robotId || null);
@@ -218,9 +238,7 @@ export function QrStaffCameraOverlay({
       }
     };
 
-    timer = setTimeout(() => {
-      void checkVerification();
-    }, isExpired ? 100 : VERIFY_POLL_MS);
+    void checkVerification();
 
     return () => {
       cancelled = true;
@@ -261,6 +279,8 @@ export function QrStaffCameraOverlay({
       title={legLabel}
       remainingSec={remainingSec}
       statusText="Đang chờ robot xác thực mã QR"
+      rejectionMessage={attempt ? qrRejectionText(attempt.reason) ?? 'Mã QR chưa được chấp nhận. Vui lòng thử lại.' : feedback}
+      attemptNo={attempt?.attemptNo}
       expired={isExpired}
       onReconnect={reconnect}
       liveStreamHtml={streamConfig?.html ?? null}

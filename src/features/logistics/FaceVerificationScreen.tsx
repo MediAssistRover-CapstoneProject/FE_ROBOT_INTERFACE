@@ -15,8 +15,10 @@ import {
   FaceAuthPhase,
   FaceAuthViewState,
   buildFaceAuthSessionKey,
+  mapFaceVerifyReasonToMessage,
 } from './faceAuthController';
 import { useDeliveryLiveCamera } from './useDeliveryLiveCamera';
+import { useRejectedAuthAttempt } from './useRejectedAuthAttempt';
 
 export interface FaceVerificationScreenProps {
   jobId?: string | null;
@@ -48,7 +50,6 @@ const EXPIRED_DISMISS_MS = 2_200;
 function getFaceStatusLabel(state: FaceAuthViewState): string {
   if (state.phase === 'expired') return 'Phiên quét đã hết hạn';
   if (state.phase === 'cancelled' || state.phase === 'step_changed') return 'Phiên quét đã dừng';
-  if (state.lastVerifyReason && state.lastVerifyReason !== 'MATCH') return 'Chưa khớp · Vui lòng thử lại';
   if (state.phase === 'verifying') return 'Đang xác thực khuôn mặt';
   if (state.phase === 'scanning' && state.sessionId) return 'Đang quét khuôn mặt người nhận';
   return 'Đang chờ phiên xác thực';
@@ -239,6 +240,11 @@ export function FaceVerificationScreen({
     Boolean(jobId) &&
     isLiveScanPhase.includes(viewState.phase);
   const effectiveRobotId = viewState.robotId || robotId || apiClient.getRobotId();
+  const scanning = active && !viewState.isOffline && viewState.remainingSec !== 0 &&
+    (viewState.phase === 'scanning' || viewState.phase === 'verifying');
+  const attempt = useRejectedAuthAttempt(jobId ?? '', authJobStepId ?? null, viewState.sessionId,
+    'FACE_VERIFICATION', scanning, viewState.lastRejectedAuthAttempt);
+  const reason = attempt?.reason ?? viewState.lastVerifyReason;
 
   const {
     previewState,
@@ -305,8 +311,10 @@ export function FaceVerificationScreen({
       elapsedSec={viewState.elapsedSec}
       statusText={getFaceStatusLabel(viewState)}
       feedbackMessage={viewState.feedbackMessage}
+      rejectionMessage={scanning && reason && reason !== 'MATCH' ? mapFaceVerifyReasonToMessage(reason) : null}
+      attemptNo={attempt?.attemptNo}
       isOffline={viewState.isOffline}
-      expired={viewState.phase === 'expired'}
+      expired={viewState.phase === 'expired' || viewState.remainingSec === 0}
       onReconnect={reconnect}
       liveStreamHtml={streamConfig?.html ?? null}
       liveStreamKey={streamConfig?.reloadKey ?? null}

@@ -27,6 +27,8 @@ interface RobotAuthCameraViewProps {
   elapsedSec?: number | null;
   statusText: string;
   feedbackMessage?: string | null;
+  rejectionMessage?: string | null;
+  attemptNo?: number;
   isOffline?: boolean;
   expired?: boolean;
   onReconnect?: () => void;
@@ -51,6 +53,8 @@ export function RobotAuthCameraView({
   elapsedSec,
   statusText,
   feedbackMessage,
+  rejectionMessage,
+  attemptNo,
   isOffline = false,
   expired = false,
   onReconnect,
@@ -124,6 +128,7 @@ export function RobotAuthCameraView({
   const instruction = mode === 'qr'
     ? 'Đưa mã QR trên điện thoại vào khung camera'
     : 'Vui lòng nhìn vào camera trên thân robot';
+  const showRejection = !expired && !isOffline && !!rejectionMessage;
 
   const placeholderTitle = expired
     ? 'Phiên xác thực đã hết hạn'
@@ -154,7 +159,7 @@ export function RobotAuthCameraView({
 
   return (
     <View style={styles.root} testID={testID}>
-      <View style={styles.cameraFrame}>
+      <View testID={`${mode}-camera-frame`} style={styles.cameraFrame}>
         {shouldMountStream && liveStreamHtml ? (
           <View style={styles.streamLayer}>
             {Platform.OS === 'web' ? (
@@ -273,12 +278,25 @@ export function RobotAuthCameraView({
             ) : null}
           </View>
         </View>
-
-        <View style={styles.footer} pointerEvents="none">
-          <AppText style={styles.instruction}>{instruction}</AppText>
-          <AppText style={styles.status} numberOfLines={2} accessibilityLiveRegion="polite">
-            {expired ? 'Phiên quét đã hết hạn' : feedbackMessage || statusText}
-          </AppText>
+      </View>
+      <View style={[styles.footer, showRejection && styles.rejectionPanel]}
+        testID={`${mode}-scan-feedback`}>
+        <Ionicons name={showRejection ? 'alert-circle-outline' : expired ? 'time-outline' : mode === 'qr' ? 'qr-code-outline' : 'person-outline'}
+          size={26} color={showRejection ? colors.dangerDark : colors.heroSurface} accessible={false} />
+        <View style={styles.feedbackBody}>
+          {showRejection ? (
+            <View accessibilityRole="alert" accessibilityLiveRegion="polite">
+              <AppText style={styles.rejectionLabel}>{attemptNo ? `Lần quét ${attemptNo}` : 'Phản hồi xác thực'}</AppText>
+              <AppText style={styles.rejectionMessage}>{rejectionMessage}</AppText>
+            </View>
+          ) : (
+            <>
+              <AppText style={styles.instruction}>{expired ? 'Đã hết thời gian xác thực' : instruction}</AppText>
+              <AppText style={styles.status} accessibilityLiveRegion="polite">
+                {expired ? 'Đang chờ robot chuyển bước.' : feedbackMessage || statusText}
+              </AppText>
+            </>
+          )}
         </View>
       </View>
     </View>
@@ -370,9 +388,14 @@ const styles = StyleSheet.create({
   elapsed: { color: '#CBD5E1', fontSize: 12 },
   remaining: { color: '#FFFFFF', fontSize: 18, fontWeight: '800' },
   footer: {
-    position: 'absolute', bottom: 0, left: 0, right: 0, zIndex: 4,
-    backgroundColor: 'rgba(10, 41, 59, 0.90)', padding: spacing.lg, alignItems: 'center', gap: spacing.xs,
+    flexShrink: 0, flexDirection: 'row', alignItems: 'center', gap: spacing.md,
+    marginTop: spacing.sm, paddingVertical: spacing.md, paddingHorizontal: spacing.lg,
+    backgroundColor: colors.surface, borderRadius: radii.md, borderWidth: 1, borderColor: colors.border,
   },
-  instruction: { color: '#FFFFFF', fontSize: 19, lineHeight: 26, fontWeight: '700', textAlign: 'center' },
-  status: { color: '#BAE6FD', fontSize: 13, lineHeight: 18, textAlign: 'center' },
+  feedbackBody: { flex: 1, minWidth: 0 },
+  rejectionPanel: { backgroundColor: colors.dangerSurface, borderColor: '#F2B8BB' },
+  rejectionLabel: { color: colors.dangerDark, fontSize: 13, lineHeight: 18, fontWeight: '600' },
+  rejectionMessage: { color: colors.dangerDark, fontSize: 18, lineHeight: 25, fontWeight: '700' },
+  instruction: { color: colors.textPrimary, fontSize: 18, lineHeight: 25, fontWeight: '700' },
+  status: { color: colors.textSecondary, fontSize: 14, lineHeight: 20 },
 });

@@ -25,6 +25,8 @@ import {
   resolveRobotFaceExpression,
 } from './robotDisplayMode';
 import { FaceVerificationScreen } from '../logistics/FaceVerificationScreen';
+import { DeliverySosBanner } from '../logistics/DeliverySosBanner';
+import { isDeliverySosStep } from '../logistics/deliverySosHandover';
 import {
   ActiveAuthOverlayState,
   resolveAuthenticateOverlayForSnapshot,
@@ -263,7 +265,9 @@ export function PatientHubScreen({ route, navigation }: Props) {
         loadPartyInfo: (reqId, purpose, expectedAccountId) =>
           robotMapService.loadDeliveryAuthPartyInfo(reqId, purpose, expectedAccountId),
       });
-      if (!mountedRef.current || !overlay) {
+      const latest = latestAuthSnapRef.current;
+      if (!mountedRef.current || !overlay || latest?.activeJobId !== jobId ||
+          (latest.selectedJobStepId ?? null) !== stepId || latest.selectedStepCode === 'AUTH_SOS') {
         return;
       }
       setActiveAuthOverlay((prev) =>
@@ -615,7 +619,11 @@ export function PatientHubScreen({ route, navigation }: Props) {
         setActiveVoice(null);
       }
 
-      if (snap.activeJobId && snap.selectedStepType === 'AUTHENTICATE') {
+      if (isDeliverySosStep(snap.selectedStepCode) && activeAuthOverlayRef.current) {
+        activeAuthOverlayRef.current = null;
+        setActiveAuthOverlay(null);
+      }
+      if (snap.activeJobId && snap.selectedStepType === 'AUTHENTICATE' && snap.selectedStepCode !== 'AUTH_SOS') {
         latestAuthSnapRef.current = snap;
         void syncAuthWindow(snap);
       } else {
@@ -1585,7 +1593,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
       ) : null}
 
       {/* Lớp phủ xác thực QR / Camera Khuôn mặt (giữ nguyên map mounted bên dưới) */}
-      {activeAuthOverlay ? (
+      {activeAuthOverlay && !isDeliverySosStep(selectedStepCode) ? (
         <View
           style={[
             styles.authOverlayContainer,
@@ -1642,6 +1650,9 @@ export function PatientHubScreen({ route, navigation }: Props) {
           )}
         </View>
       ) : null}
+
+      {isFocused && isAppActive && watchedRobotId && <DeliverySosBanner key={watchedRobotId}
+        robotId={watchedRobotId} jobId={activeJobId} step={selectedStepCode} top={padTop} />}
 
       {/* Nút SOS hình tròn nổi, có thể kéo di chuyển tự do trên màn hình tablet */}
       <DraggableSosButton

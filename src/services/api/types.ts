@@ -367,6 +367,7 @@ export interface CameraVerifyRequest {
  * hoặc do client poll. Khi có trường này, robot biết cần mở camera quét.
  */
 export interface StaffQrScanWindow {
+  challengeId?: string;
   jobId: string;
   authJobStepId: string;
   purpose?: 'DELIVERY_SENDER' | 'DELIVERY_RECEIVER';

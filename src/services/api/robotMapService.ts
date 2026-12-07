@@ -21,6 +21,8 @@ import {
 } from './serverClock';
 import type { DeliveryAuthMethod, DeliveryAuthPurpose } from './types';
 import defaultPresentationData from './defaultPresentationMap.json';
+import type { DeliverySosView } from '../../features/logistics/deliverySosHandover';
+import { parseRejectedAuthAttempt, type RejectedAuthAttempt } from '../../features/logistics/authScanFeedback';
 
 export interface PresentationPoint {
   x: number;
@@ -382,6 +384,8 @@ export interface JobCameraPreviewFrame {
 }
 
 export interface JobQrStepStatusResult {
+  lastRejectedAuthAttempt?: RejectedAuthAttempt | null;
+  verificationReason?: string | null;
   jobStatus: string;
   stepStatus: string | null;
   verified: boolean;
@@ -1461,6 +1465,19 @@ class RobotMapService {
    * Kiểm tra xác thực bước AUTHENTICATE (QR hoặc Khuôn mặt) trên Job qua GET /api/v1/jobs/{jobId}.
    * Nếu truyền stepId, chỉ đọc đúng bước đó — không bao giờ fallback sang bước AUTHENTICATE của chặng khác.
    */
+  public async getDeliverySosView(jobId: string, robotId: string, signal: AbortSignal): Promise<DeliverySosView | null> {
+    const token = await this.getViewerToken();
+    if (!token || signal.aborted) return null;
+    const res = await fetch(`${REMOTE_API_BASE}/jobs/${encodeURIComponent(jobId)}/delivery-sos-handover`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }, signal,
+    });
+    recordServerTimeFromHeaders(res.headers);
+    if (!res.ok) return null;
+    const raw = await res.json();
+    const view = raw?.data ?? raw;
+    return view?.jobId === jobId && view.robotId === robotId && typeof view.status === 'string' ? view : null;
+  }
+
   public async checkJobQrStepStatus(
     jobId: string,
     stepId?: string | null
@@ -1627,6 +1644,13 @@ class RobotMapService {
         jobStatus,
         stepStatus,
         verified,
+        lastRejectedAuthAttempt: !verified && jobStatus === 'RUNNING' && stepStatus === 'RUNNING' &&
+          targetStep?.stepTypeSnapshot === 'AUTHENTICATE' && selectedJobStepId === targetStep.jobStepId
+          ? parseRejectedAuthAttempt(targetStep.lastRejectedAuthAttempt) : null,
+        verificationReason: !verified && targetStep?.stepTypeSnapshot === 'AUTHENTICATE'
+          ? [resultJson?.reason, resultJson?.error_code, targetStep?.errorDetailsJson?.reason, targetStep?.errorDetailsJson?.message,
+              targetStep?.errorCode].find(value => typeof value === 'string' && value.trim()) ?? null
+          : null,
         jobId: typeof job?.jobId === 'string' ? job.jobId : jobId,
         robotId: typeof job?.robotId === 'string' ? job.robotId : null,
         jobCode: typeof job?.jobCode === 'string' ? job.jobCode : null,

@@ -1107,6 +1107,7 @@ describe('robotMapService polling & viewer auth optimization', () => {
     global.fetch = fetchMock;
 
     const win = await robotApiService.getStaffQrScanWindow('job-qr-1');
+    expect(win?.challengeId).toBe('chal-1');
     expect(win?.purpose).toBe('DELIVERY_RECEIVER');
     expect(win?.authJobStepId).toBe('step-auth-1');
 
@@ -1250,6 +1251,9 @@ describe('robotMapService polling & viewer auth optimization', () => {
     const senderAcc = 'dddddddd-1111-4111-8111-111111111111';
     const receiverAcc = 'eeeeeeee-1111-4111-8111-111111111111';
 
+    const rejection = { jobId: faceJobId, jobStepId: receiverStepId, sessionId: 'face-session',
+      method: 'FACE_VERIFICATION', attemptNo: 2, reason: 'NO_MATCH' };
+
     global.fetch = vi.fn<typeof fetch>(async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url === `${REMOTE_API_BASE}/auth/login`) {
@@ -1284,6 +1288,7 @@ describe('robotMapService polling & viewer auth optimization', () => {
               status: 'RUNNING',
               resolvedInputsJson: { method: 'FACE_VERIFICATION', purpose: 'DELIVERY_RECEIVER' },
               resultJson: { action: 'AWAIT_FACE_VERIFICATION', expires_at: '2026-11-19T12:00:00Z' },
+              lastRejectedAuthAttempt: rejection,
             },
           ],
         });
@@ -1298,6 +1303,7 @@ describe('robotMapService polling & viewer auth optimization', () => {
     expect(receiverStatus?.authMethod).toBe('FACE_VERIFICATION');
     expect(receiverStatus?.purpose).toBe('DELIVERY_RECEIVER');
     expect(receiverStatus?.expectedAccountId).toBe(receiverAcc);
+    expect(receiverStatus?.lastRejectedAuthAttempt).toEqual(rejection);
 
     // Asking for an unknown stepId must NOT fall back to sender's SUCCEEDED step
     const missingStep = await robotMapService.checkJobQrStepStatus(faceJobId, 'ffffffff-1111-4111-8111-111111111111');

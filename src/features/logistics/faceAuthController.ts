@@ -1,5 +1,6 @@
 import { isValidUuid, normalizeFaceJpegBase64 } from '../../services/api/faceValidation';
 import { getServerNowMs } from '../../services/api/serverClock';
+import type { RejectedAuthAttempt } from './authScanFeedback';
 import type {
   DeliveryAuthPartyInfo,
   JobQrStepStatusResult,
@@ -45,6 +46,7 @@ export interface FaceAuthViewState {
   deliveryLocationLabel: string | null;
   verifyInFlight: boolean;
   lastVerifyReason: FaceVerifyReason | null;
+  lastRejectedAuthAttempt?: RejectedAuthAttempt | null;
   feedbackMessage: string | null;
   isOffline: boolean;
   compartmentLocked: boolean;
@@ -176,11 +178,15 @@ const FACE_REASON_MESSAGES: Record<string, string> = {
   LOW_QUALITY: 'Hình ảnh chưa rõ nét. Vui lòng đứng cách 50–80 cm, đủ ánh sáng và giữ yên.',
   NO_MATCH: 'Khuôn mặt chưa khớp với nhân viên được giao chặng này. Vui lòng thử lại.',
   FACE_AI_UNAVAILABLE: 'Dịch vụ nhận diện khuôn mặt tạm thời gián đoạn. Đang chờ thử lại.',
+  FACE_AI_BUSY: 'Dịch vụ nhận diện đang bận. Vui lòng thử lại.',
+  FACE_SESSION_EXPIRED_OR_CHANGED: 'Phiên xác thực khuôn mặt đã hết hạn hoặc đã thay đổi.',
+  FACE_AVATAR_CHANGED: 'Ảnh xác thực của nhân viên đã thay đổi.',
+  FACE_MODEL_CHANGED: 'Mô hình nhận diện đã thay đổi. Cần kiểm tra lại hồ sơ khuôn mặt.',
 };
 
 export function mapFaceVerifyReasonToMessage(reason?: string | null): string {
   if (!reason) return 'Xác thực khuôn mặt chưa thành công. Vui lòng thử lại.';
-  return FACE_REASON_MESSAGES[reason] ?? `Xác thực chưa khớp (${reason}). Vui lòng thử lại.`;
+  return FACE_REASON_MESSAGES[reason.trim().toUpperCase()] ?? 'Xác thực khuôn mặt chưa thành công. Vui lòng thử lại.';
 }
 
 function inferPurposeFromStepCode(stepCode?: string | null): DeliveryAuthPurpose | null {
@@ -265,7 +271,7 @@ export async function resolveAuthenticateOverlayForSnapshot(
   const nowMs = (deps.now ?? getServerNowMs)();
   const jobId = snap.activeJobId;
   const stepId = snap.selectedJobStepId ?? null;
-  if (!jobId || snap.selectedStepType !== 'AUTHENTICATE') {
+  if (!jobId || snap.selectedStepType !== 'AUTHENTICATE' || snap.selectedStepCode === 'AUTH_SOS') {
     return null;
   }
   const expectedRobot = deps.expectedRobotId?.trim() || null;
@@ -278,6 +284,7 @@ export async function resolveAuthenticateOverlayForSnapshot(
 
   const stepInfo = await deps.checkJobStepStatus(jobId, stepId).catch(() => null);
   if (stepInfo) {
+    if (stepInfo.stepCode === 'AUTH_SOS') return null;
     if (stepInfo.jobId && stepInfo.jobId.toLowerCase() !== jobId.toLowerCase()) {
       return null;
     }
@@ -846,6 +853,10 @@ export class FaceAuthController {
       }
 
       // 2. Hủy job / dừng bước / bước thất bại
+      if (stepInfo?.stepStatus === 'TIMED_OUT') {
+        this.transitionToTerminal('expired', 'Đã hết thời gian xác thực khuôn mặt.');
+        return;
+      }
       if (isJobOrStepTerminalFailure(stepInfo)) {
         this.transitionToTerminal('cancelled', 'Nhiệm vụ hoặc bước xác thực đã bị hủy.');
         return;
@@ -916,7 +927,8 @@ export class FaceAuthController {
           this.windowOpenedAtMs = this.now();
           this.lastSubmittedFrameAtMs = null;
         }
-        const nextVerifyReason = isSameSession ? this.state.lastVerifyReason : null;
+        const nextVerifyReason = (stepInfo?.authJobStepId === faceWin.authJobStepId ? stepInfo?.verificationReason : null) ??
+          (isSameSession ? this.state.lastVerifyReason : null);
         this.hadActiveWindow = true;
         this.emit({
           phase: this.verifyInFlight ? 'verifying' : 'scanning',
@@ -925,6 +937,7 @@ export class FaceAuthController {
           windowStartedAt:
             faceWin.startedAt ?? (isSameSession ? this.state.windowStartedAt : null),
           lastVerifyReason: nextVerifyReason,
+          lastRejectedAuthAttempt: stepInfo?.lastRejectedAuthAttempt ?? null,
           isOffline: false,
           feedbackMessage:
             nextVerifyReason && nextVerifyReason !== 'MATCH'
@@ -952,6 +965,8 @@ export class FaceAuthController {
       this.emit({
         phase: 'waiting_window',
         sessionId: null,
+        lastVerifyReason: null,
+        lastRejectedAuthAttempt: null,
         expiresAt: effectiveExpiresAt,
         isOffline: false,
         feedbackMessage: this.hadActiveWindow
@@ -1139,7 +1154,9 @@ export class FaceAuthController {
       }
 
       if (isJobOrStepTerminalFailure(stepInfo)) {
-        this.transitionToTerminal('cancelled', 'Nhiệm vụ đã bị hủy trong lúc xác thực.');
+        const expired = stepInfo?.stepStatus === 'TIMED_OUT';
+        this.transitionToTerminal(expired ? 'expired' : 'cancelled',
+          expired ? 'Đã hết thời gian xác thực khuôn mặt.' : 'Nhiệm vụ đã bị hủy trong lúc xác thực.');
         return { submitted: true, response };
       }
 

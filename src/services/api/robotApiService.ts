@@ -731,13 +731,15 @@ class RobotApiService {
     try {
       const challenge = await apiClient.request<{
         challengeId?: string;
+        jobId?: string;
         authJobStepId?: string;
         purpose?: 'DELIVERY_SENDER' | 'DELIVERY_RECEIVER';
         expiresAt?: string;
       }>(`/api/v1/pi/jobs/${jobId}/qr-challenge`);
-      if (!challenge || !challenge.authJobStepId) return null;
+      if (!challenge?.authJobStepId || (challenge.jobId && challenge.jobId.toLowerCase() !== jobId.toLowerCase())) return null;
       return {
         jobId,
+        challengeId: challenge.challengeId,
         authJobStepId: challenge.authJobStepId,
         purpose: challenge.purpose,
         expiresAt: challenge.expiresAt ?? new Date(Date.now() + 600_000).toISOString(),
