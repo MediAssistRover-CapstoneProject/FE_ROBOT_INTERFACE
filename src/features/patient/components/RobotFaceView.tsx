@@ -52,7 +52,7 @@ const SPEECH_SYLLABLE_STEPS: ReadonlyArray<{
   { sy: 0.25, sx: 1.03, ms: 120 },
 ];
 
-export function RobotFaceView({
+export const RobotFaceView = React.memo(function RobotFaceView({
   expression,
   activeVoice,
   mqttConnected = true,
@@ -732,7 +732,7 @@ export function RobotFaceView({
       </View>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   root: {

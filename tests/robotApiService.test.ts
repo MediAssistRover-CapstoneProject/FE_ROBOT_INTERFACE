@@ -1484,6 +1484,7 @@ describe('robotMapService polling & viewer auth optimization', () => {
       lastAnswerText: 'Quầy thuốc nằm ở tầng 1, khu A.',
       lastIntentCode: 'ASK_INFO',
       lastCommandAt: '2026-11-19T10:00:02Z',
+      latestCommandReceivedAt: '2026-11-19T10:00:00Z',
     });
     expect(second).toEqual(first);
     // Mutable playback state cannot be cached forever without a completion flag.

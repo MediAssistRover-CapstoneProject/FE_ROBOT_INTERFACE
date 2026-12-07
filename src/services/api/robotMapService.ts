@@ -301,6 +301,16 @@ interface CachedVoiceCommandEntry {
   cachedAt: number;
 }
 
+interface VoiceCommandMetadata {
+  voiceCommandId: string;
+  voiceInteractionId?: string;
+  receivedAt?: string | null;
+  processedAt?: string | null;
+  status?: string | null;
+  intentCode?: string | null;
+  rawDataAvailable?: boolean;
+}
+
 interface CachedJobInteractSpeechEntry {
   summary: ActiveVoiceInteractionSummary | null;
   settled: boolean;
@@ -326,6 +336,7 @@ export interface ActiveVoiceInteractionSummary {
   lastAnswerText: string | null;
   lastIntentCode: string | null;
   lastCommandAt: string | null;
+  latestCommandReceivedAt?: string | null;
   speechPlaybackCompleted?: boolean | null;
   source?: 'voice_interaction' | 'job_interact';
 }
@@ -1859,244 +1870,254 @@ class RobotMapService {
         ? options.includeRecentCompletedMs
         : 0;
 
-    const hint = options?.commandHint;
-    const hintRefresh = hint?.latestCommandId && hint.source !== 'job_interact'
-      ? this.refreshVoiceCommand(hint, headers, options?.signal).then((summary) => {
-          if (summary && !options?.signal?.aborted) options?.onUpdate?.(summary);
-        }).catch(() => {})
-      : Promise.resolve();
+    // All reads belong to this poll. A superseded detail must not hold up the
+    // following turn or publish into it, even if the transport aborts slowly.
+    const parentSignal = options?.signal;
+    const pollController = new AbortController();
+    const abortPoll = () => pollController.abort();
+    if (parentSignal?.aborted) abortPoll();
+    else parentSignal?.addEventListener('abort', abortPoll);
+    const signal = pollController.signal;
+    const candidate = options?.commandHint;
+    const hint = candidate?.status === 'ACTIVE' && candidate.source !== 'job_interact' &&
+      candidate.robotId.toLowerCase() === targetRobotId.toLowerCase() ? candidate : null;
+    const detailRequests = new Map<string, Promise<any>>();
+    const readingDetails = new Set<string>();
+    const readDetail = (interactionId: string, commandId: string, refresh = false) => {
+      const previous = detailRequests.get(commandId);
+      if (previous && (!refresh || readingDetails.has(commandId))) return previous;
+      readingDetails.add(commandId);
+      const request = this.readVoiceCommandDetail(interactionId, commandId, headers, signal)
+        .finally(() => { readingDetails.delete(commandId); });
+      detailRequests.set(commandId, request);
+      return request;
+    };
+
+    let canPublishKnownInteraction = true;
+    let interactionPending = true;
+    let knownCommandId = hint?.latestCommandId;
+    let finishedCommandId = hint?.lastAnswerText && hint.speechPlaybackCompleted ? hint.latestCommandId : null;
+    const statusFilter = recentCompletedMs > 0 ? '' : '&status=ACTIVE';
+    const interactionPath = `/interactions?robotId=${encodeURIComponent(targetRobotId)}${statusFilter}&page=0&size=1`;
+
+    // Start requests for known IDs while the server confirms the current interaction.
+    // The server's inclusive "from" applies to startedAt. A confirmed session
+    // and all newer sessions fit this range without scanning the robot's history.
+    const since = hint?.startedAt;
+    const scopedPath = since && Number.isFinite(Date.parse(since))
+      ? `${interactionPath}&from=${encodeURIComponent(since)}` : interactionPath;
+    const interactionRequest = this.readVoiceHistory(scopedPath, headers, signal);
+    let knownCommands: Promise<VoiceCommandMetadata | null> | null = null;
+    let commandTimer: ReturnType<typeof setTimeout> | undefined;
+    const refreshKnownSession = async (repeat = false) => {
+      if (!hint || !interactionPending || signal.aborted) return;
+      knownCommands = this.readLatestVoiceCommand(hint.voiceInteractionId, headers, signal);
+      const latest = await knownCommands;
+      if (!interactionPending || signal.aborted) return;
+      if (latest) {
+        const needsDetail = latest.voiceCommandId !== finishedCommandId &&
+          (repeat || !detailRequests.has(latest.voiceCommandId));
+        knownCommandId = latest.voiceCommandId;
+        if (latest.rawDataAvailable === true && needsDetail) {
+          const detail = await readDetail(hint.voiceInteractionId, latest.voiceCommandId, repeat);
+          if (!interactionPending || signal.aborted) return;
+          if (detail) {
+            const next = this.mergeVoiceCommandDetail(this.withVoiceCommandMetadata(hint, latest), detail);
+            if (next.lastAnswerText && next.speechPlaybackCompleted) finishedCommandId = latest.voiceCommandId;
+            if (next.lastAnswerText || next.lastUserText) options?.onUpdate?.(next);
+          }
+        }
+      }
+      // Pi can record a new reply after the first command read, while the
+      // slower robot history query is still running. Only follow this session.
+      if (options?.onUpdate) {
+        commandTimer = setTimeout(() => { void refreshKnownSession(true).catch(() => {}); }, 250);
+      }
+    };
+    if (hint) void refreshKnownSession().catch(() => {});
+    if (hint?.latestCommandId && (hint.lastUserText || hint.lastAnswerText) &&
+        !(hint.lastAnswerText && hint.speechPlaybackCompleted)) {
+      void readDetail(hint.voiceInteractionId, hint.latestCommandId).then((detail) => {
+        if (detail && canPublishKnownInteraction && knownCommandId === hint.latestCommandId && !signal.aborted) {
+          const next = this.mergeVoiceCommandDetail(hint, detail);
+          if (next.lastAnswerText && next.speechPlaybackCompleted) finishedCommandId = hint.latestCommandId;
+          options?.onUpdate?.(next);
+        }
+      }).catch(() => {});
+    }
 
     try {
-      const interactionUrl =
-        recentCompletedMs > 0
-          ? `${REMOTE_API_BASE}/voice/interactions?robotId=${encodeURIComponent(
-              targetRobotId,
-            )}&page=0&size=1`
-          : `${REMOTE_API_BASE}/voice/interactions?robotId=${encodeURIComponent(
-              targetRobotId,
-            )}&status=ACTIVE&page=0&size=1`;
-
-      const intRes = await fetch(interactionUrl, {
-        headers,
-        signal: options?.signal,
-      });
-      recordServerTimeFromHeaders(intRes.headers);
-      if (intRes.status === 401) {
-        cachedViewerToken = null;
-        tokenExpiresAt = 0;
-        if (options?.throwOnError) throw new Error('Voice session expired');
-        return null;
+      let intRaw = await interactionRequest;
+      if (scopedPath !== interactionPath && intRaw?.content?.length === 0 && !signal.aborted) {
+        // A withdrawn session can expose an older session again.
+        canPublishKnownInteraction = false;
+        interactionPending = false;
+        intRaw = await this.readVoiceHistory(interactionPath, headers, signal);
       }
-      if (!intRes.ok) {
-        if (options?.throwOnError) throw new Error('Voice interaction unavailable');
-        return null;
-      }
-
-      const intRaw = await intRes.json();
+      interactionPending = false;
       const rows: any[] = Array.isArray(intRaw?.content) ? intRaw.content : [];
       const nowServerMs = getServerNowMs();
-      const matchedRow = rows.find((r) => {
-        if (typeof r?.voiceInteractionId !== 'string') return false;
-        if (r?.robotId && String(r.robotId).toLowerCase() !== targetRobotId.toLowerCase()) {
-          return false;
-        }
-        if (r?.status === 'ACTIVE') return true;
-        if (recentCompletedMs > 0 && r?.status === 'COMPLETED' && typeof r?.endedAt === 'string') {
-          const endedMs = Date.parse(r.endedAt);
-          if (Number.isFinite(endedMs) && nowServerMs - endedMs <= recentCompletedMs) {
-            return true;
-          }
-        }
-        return false;
+      const matchedRow = rows.find((row) => {
+        if (typeof row?.voiceInteractionId !== 'string') return false;
+        if (row.robotId && String(row.robotId).toLowerCase() !== targetRobotId.toLowerCase()) return false;
+        if (row.status === 'ACTIVE') return true;
+        return recentCompletedMs > 0 && row.status === 'COMPLETED' &&
+          typeof row.endedAt === 'string' && nowServerMs - Date.parse(row.endedAt) <= recentCompletedMs;
       });
       if (!matchedRow) {
+        canPublishKnownInteraction = false;
         return null;
       }
 
-      const interactionStatus: 'ACTIVE' | 'COMPLETED' =
-        matchedRow.status === 'COMPLETED' ? 'COMPLETED' : 'ACTIVE';
-      const interactionId = String(matchedRow.voiceInteractionId);
-      let latestCommandId: string | null = null;
-      let latestCommandStatus: string | undefined = undefined;
-      let lastUserText: string | null = null;
-      let lastAnswerText: string | null = null;
-      let lastIntentCode: string | null = null;
-      let lastCommandAt: string | null = null;
-      let speechPlaybackCompleted: boolean | undefined = undefined;
+      const interactionId: string = matchedRow.voiceInteractionId;
+      const matchesHint = interactionId === hint?.voiceInteractionId;
+      if (!matchesHint) canPublishKnownInteraction = false;
+      let summary: ActiveVoiceInteractionSummary = {
+        voiceInteractionId: interactionId,
+        robotId: String(matchedRow.robotId || targetRobotId),
+        status: matchedRow.status,
+        startedAt: typeof matchedRow.startedAt === 'string' ? matchedRow.startedAt : null,
+        detectedIntent: typeof matchedRow.detectedIntent === 'string' ? matchedRow.detectedIntent : null,
+        latestCommandId: null,
+        lastUserText: null,
+        lastAnswerText: null,
+        lastIntentCode: null,
+        lastCommandAt: null,
+      };
+      if (summary.status === 'COMPLETED' && typeof matchedRow.endedAt === 'string') {
+        summary.endedAt = matchedRow.endedAt;
+      }
 
       try {
-        const cmdListRes = await fetch(
-          `${REMOTE_API_BASE}/voice/commands?interactionId=${encodeURIComponent(
-            interactionId,
-          )}&page=0&size=1`,
-          { headers, signal: options?.signal },
-        );
-        recordServerTimeFromHeaders(cmdListRes.headers);
-        if (!cmdListRes.ok && options?.throwOnError) throw new Error('Voice command unavailable');
-        if (cmdListRes.ok) {
-          const cmdRaw = await cmdListRes.json().catch(() => null);
-          const cmdRows: any[] = Array.isArray(cmdRaw?.content) ? cmdRaw.content : [];
-          const latest = cmdRows[0];
-          if (latest && typeof latest.voiceCommandId === 'string') {
-            latestCommandId = latest.voiceCommandId;
-            if (typeof latest.status === 'string' && latest.status.trim()) {
-              latestCommandStatus = latest.status.trim().toUpperCase();
-            }
-            lastIntentCode = typeof latest.intentCode === 'string' ? latest.intentCode : null;
-            const listProcessedAt =
-              typeof latest.processedAt === 'string' ? latest.processedAt : null;
-            lastCommandAt =
-              listProcessedAt ??
-              (typeof latest.receivedAt === 'string' ? latest.receivedAt : null);
+        const latest = await (matchesHint && knownCommands
+          ? knownCommands
+          : this.readLatestVoiceCommand(interactionId, headers, signal));
+        if (latest) {
+          const commandId: string = latest.voiceCommandId;
+          const processedAt = typeof latest.processedAt === 'string' ? latest.processedAt : null;
+          summary = this.withVoiceCommandMetadata(summary, latest);
 
-            if (latest.rawDataAvailable === true && latestCommandId) {
-              const cachedEntry = voiceCommandDetailCache.get(latestCommandId);
-              const cachedAnswer = cachedEntry?.detail?.parameters?.answer_text;
-              const hasCachedAnswer =
-                typeof cachedAnswer === 'string' && cachedAnswer.trim().length > 0;
-              const statusChanged = Boolean(
-                latestCommandStatus &&
-                  cachedEntry?.status &&
-                  latestCommandStatus !== cachedEntry.status,
-              );
-              const processedAtChanged = Boolean(
-                listProcessedAt &&
-                  cachedEntry?.processedAt !== listProcessedAt,
-              );
-
-              let detail =
-                cachedEntry && hasCachedAnswer && !statusChanged && !processedAtChanged &&
-                  cachedEntry.detail?.parameters?.speech_playback_completed === true &&
-                  Date.now() - cachedEntry.cachedAt < 2_000
-                  ? cachedEntry.detail
-                  : null;
-
-              if (!detail) {
-                const detailRes = await fetch(
-                  `${REMOTE_API_BASE}/voice/commands/${encodeURIComponent(latestCommandId)}`,
-                  { headers, signal: options?.signal },
-                );
-                recordServerTimeFromHeaders(detailRes.headers);
-                if (detailRes.ok) {
-                  detail = await detailRes.json().catch(() => null);
-                  if (detail && typeof detail === 'object') {
-                    if (voiceCommandDetailCache.size > 120) {
-                      const oldestKey = voiceCommandDetailCache.keys().next().value;
-                      if (oldestKey) voiceCommandDetailCache.delete(oldestKey);
-                    }
-                    const resolvedStatus =
-                      typeof detail.status === 'string' && detail.status.trim()
-                        ? detail.status.trim().toUpperCase()
-                        : latestCommandStatus ?? null;
-                    const resolvedProcessedAt =
-                      typeof detail.processedAt === 'string'
-                        ? detail.processedAt
-                        : listProcessedAt;
-                    voiceCommandDetailCache.set(latestCommandId, {
-                      detail,
-                      status: resolvedStatus,
-                      processedAt: resolvedProcessedAt,
-                      cachedAt: Date.now(),
-                    });
-                  }
-                } else if (cachedEntry) {
-                  detail = cachedEntry.detail;
-                }
-              }
-
-              if (detail && typeof detail === 'object') {
-                if (typeof detail.rawText === 'string' && detail.rawText.trim()) {
-                  lastUserText = detail.rawText.trim();
-                }
-                if (
-                  typeof detail?.parameters?.answer_text === 'string' &&
-                  detail.parameters.answer_text.trim()
-                ) {
-                  lastAnswerText = detail.parameters.answer_text.trim();
-                }
-                if (typeof detail?.parameters?.speech_playback_completed === 'boolean') {
-                  speechPlaybackCompleted = detail.parameters.speech_playback_completed;
-                }
-                if (!latestCommandStatus && typeof detail.status === 'string' && detail.status.trim()) {
-                  latestCommandStatus = detail.status.trim().toUpperCase();
-                }
-                if (!lastIntentCode && typeof detail.intentCode === 'string') {
-                  lastIntentCode = detail.intentCode;
-                }
-                if (!lastCommandAt) {
-                  lastCommandAt =
-                    typeof detail.processedAt === 'string'
-                      ? detail.processedAt
-                      : typeof detail.receivedAt === 'string'
-                        ? detail.receivedAt
-                        : null;
-                }
+          if (latest.rawDataAvailable === true) {
+            const cached = voiceCommandDetailCache.get(commandId);
+            const canUseCache = cached?.detail.parameters?.speech_playback_completed === true &&
+              typeof cached.detail.parameters.answer_text === 'string' && cached.detail.parameters.answer_text.trim() &&
+              (!summary.latestCommandStatus || !cached.status || cached.status === summary.latestCommandStatus) &&
+              (!processedAt || cached.processedAt === processedAt) && Date.now() - cached.cachedAt < 2_000;
+            const startedEarly = detailRequests.has(commandId);
+            let detail = canUseCache ? cached.detail : await readDetail(interactionId, commandId);
+            if (startedEarly && detail && processedAt && !signal?.aborted) {
+              const detailAt = Date.parse(detail.processedAt ?? '');
+              if (!Number.isFinite(detailAt) || detailAt < Date.parse(processedAt)) {
+                // The list can observe a result committed after the early detail read.
+                detail = await readDetail(interactionId, commandId, true);
               }
             }
+            if (detail) summary = this.mergeVoiceCommandDetail(summary, detail);
           }
+        } else if (matchesHint && hint.latestCommandId) {
+          // A temporarily empty list should not replace the current turn.
+          const detail = await detailRequests.get(hint.latestCommandId)?.catch(() => null);
+          summary = { ...hint, status: summary.status, endedAt: summary.endedAt };
+          if (detail) summary = this.mergeVoiceCommandDetail(summary, detail);
         }
       } catch (error) {
         if (options?.throwOnError) throw error;
       }
 
-      // Nếu phiên vừa COMPLETED mà không có câu trả lời nào để hiển thị nốt thì bỏ qua ngay
-      if (interactionStatus === 'COMPLETED' && !lastAnswerText) {
-        return null;
-      }
-
-      const summary: ActiveVoiceInteractionSummary = {
-        voiceInteractionId: interactionId,
-        robotId: String(matchedRow.robotId || targetRobotId),
-        status: interactionStatus,
-        startedAt: typeof matchedRow.startedAt === 'string' ? matchedRow.startedAt : null,
-        detectedIntent:
-          typeof matchedRow.detectedIntent === 'string' ? matchedRow.detectedIntent : null,
-        latestCommandId,
-        lastUserText,
-        lastAnswerText,
-        lastIntentCode,
-        lastCommandAt,
-      };
-      if (interactionStatus === 'COMPLETED' && typeof matchedRow.endedAt === 'string') {
-        summary.endedAt = matchedRow.endedAt;
-      }
-      if (latestCommandStatus !== undefined) {
-        summary.latestCommandStatus = latestCommandStatus;
-      }
-      if (speechPlaybackCompleted !== undefined) {
-        summary.speechPlaybackCompleted = speechPlaybackCompleted;
-      }
+      canPublishKnownInteraction = false;
+      if (summary.status === 'COMPLETED' && !summary.lastAnswerText) return null;
+      if (!signal?.aborted) options?.onUpdate?.(summary);
       return summary;
     } catch (error) {
       if (options?.throwOnError) throw error;
       return null;
     } finally {
-      await hintRefresh;
+      canPublishKnownInteraction = false;
+      interactionPending = false;
+      clearTimeout(commandTimer);
+      parentSignal?.removeEventListener('abort', abortPoll);
+      abortPoll();
     }
   }
 
-  private async refreshVoiceCommand(
-    hint: ActiveVoiceInteractionSummary,
+  private async readVoiceHistory(path: string, headers: Record<string, string>, signal?: AbortSignal) {
+    const res = await fetch(`${REMOTE_API_BASE}/voice${path}`, { headers, signal });
+    if (signal?.aborted) throw new Error('Voice read cancelled');
+    recordServerTimeFromHeaders(res.headers);
+    if (res.status === 401) {
+      await this.invalidateViewerTokenIfUnauthorized();
+      throw new Error('Voice session expired');
+    }
+    if (!res.ok) throw new Error('Voice history unavailable');
+    return res.json();
+  }
+
+  private async readLatestVoiceCommand(interactionId: string, headers: Record<string, string>, signal?: AbortSignal): Promise<VoiceCommandMetadata | null> {
+    const path = `/commands?interactionId=${encodeURIComponent(interactionId)}&page=0&size=1`;
+    const data = await this.readVoiceHistory(path, headers, signal);
+    const latest = Array.isArray(data?.content) ? data.content[0] : null;
+    return typeof latest?.voiceCommandId === 'string' &&
+      (!latest.voiceInteractionId || latest.voiceInteractionId === interactionId) ? latest : null;
+  }
+
+  private async readVoiceCommandDetail(
+    interactionId: string,
+    commandId: string,
     headers: Record<string, string>,
     signal?: AbortSignal,
-  ): Promise<ActiveVoiceInteractionSummary | null> {
-    const res = await fetch(`${REMOTE_API_BASE}/voice/commands/${encodeURIComponent(hint.latestCommandId!)}`, { headers, signal });
-    if (!res.ok) return null;
-    const detail = await res.json();
-    if (detail?.voiceCommandId !== hint.latestCommandId ||
-        (detail.voiceInteractionId && detail.voiceInteractionId !== hint.voiceInteractionId)) return null;
-    const parameters = detail.parameters;
-    const answer = typeof parameters?.answer_text === 'string' ? parameters.answer_text.trim() : null;
-    const status = typeof detail.status === 'string' ? detail.status.trim().toUpperCase() : hint.latestCommandStatus;
-    const processedAt = typeof detail.processedAt === 'string' ? detail.processedAt : null;
-    voiceCommandDetailCache.set(hint.latestCommandId!, { detail, status: status ?? null, processedAt, cachedAt: Date.now() });
+  ) {
+    const detail = await this.readVoiceHistory(`/commands/${encodeURIComponent(commandId)}`, headers, signal);
+    if (detail?.voiceCommandId !== commandId ||
+        (detail.voiceInteractionId && detail.voiceInteractionId !== interactionId) || signal?.aborted) return null;
+
+    if (voiceCommandDetailCache.size >= 120 && !voiceCommandDetailCache.has(commandId)) {
+      const oldest = voiceCommandDetailCache.keys().next().value;
+      if (oldest) voiceCommandDetailCache.delete(oldest);
+    }
+    voiceCommandDetailCache.set(commandId, {
+      detail,
+      status: typeof detail.status === 'string' ? detail.status.trim().toUpperCase() : null,
+      processedAt: typeof detail.processedAt === 'string' ? detail.processedAt : null,
+      cachedAt: Date.now(),
+    });
+    return detail;
+  }
+
+  private withVoiceCommandMetadata(summary: ActiveVoiceInteractionSummary, command: VoiceCommandMetadata): ActiveVoiceInteractionSummary {
+    const receivedAt = typeof command.receivedAt === 'string' ? command.receivedAt : undefined;
+    const status = typeof command.status === 'string' ? command.status.trim().toUpperCase() : undefined;
     return {
-      ...hint, lastAnswerText: answer || null,
-      lastUserText: typeof detail.rawText === 'string' ? detail.rawText.trim() : hint.lastUserText,
-      latestCommandStatus: status,
-      lastCommandAt: processedAt ?? hint.lastCommandAt,
-      speechPlaybackCompleted: typeof parameters?.speech_playback_completed === 'boolean' ? parameters.speech_playback_completed : undefined,
+      ...summary,
+      latestCommandId: command.voiceCommandId,
+      latestCommandStatus: status || undefined,
+      latestCommandReceivedAt: receivedAt,
+      lastUserText: null,
+      lastAnswerText: null,
+      lastIntentCode: typeof command.intentCode === 'string' ? command.intentCode : null,
+      lastCommandAt: typeof command.processedAt === 'string' ? command.processedAt : receivedAt ?? null,
+      speechPlaybackCompleted: undefined,
     };
+  }
+
+  private mergeVoiceCommandDetail(summary: ActiveVoiceInteractionSummary, detail: any): ActiveVoiceInteractionSummary {
+    const parameters = detail.parameters;
+    const status = typeof detail.status === 'string' ? detail.status.trim().toUpperCase() : null;
+    const receivedAt = typeof detail.receivedAt === 'string' ? detail.receivedAt : summary.latestCommandReceivedAt;
+    const processedAt = typeof detail.processedAt === 'string' ? detail.processedAt : null;
+    const merged: ActiveVoiceInteractionSummary = {
+      ...summary,
+      lastUserText: (typeof detail.rawText === 'string' && detail.rawText.trim()) || summary.lastUserText,
+      lastAnswerText: (typeof parameters?.answer_text === 'string' && parameters.answer_text.trim()) || summary.lastAnswerText,
+      lastIntentCode: (typeof detail.intentCode === 'string' && detail.intentCode) || summary.lastIntentCode,
+      lastCommandAt: processedAt && Date.parse(processedAt) >= Date.parse(summary.lastCommandAt ?? processedAt)
+        ? processedAt : summary.lastCommandAt ?? receivedAt ?? null,
+    };
+    if (status && (status !== 'RECEIVED' || !summary.latestCommandStatus)) merged.latestCommandStatus = status;
+    if (receivedAt) merged.latestCommandReceivedAt = receivedAt;
+    if (typeof parameters?.speech_playback_completed === 'boolean') {
+      merged.speechPlaybackCompleted = parameters.speech_playback_completed;
+    }
+    return merged;
   }
 
   /**

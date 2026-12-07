@@ -8,6 +8,10 @@ function utteranceKey(voice: Voice): string {
   return `${voice.voiceInteractionId}:${voice.latestCommandId ?? ''}`;
 }
 
+function commandReceivedAt(voice: Voice): number {
+  return Date.parse(voice.latestCommandReceivedAt ?? voice.lastCommandAt ?? '');
+}
+
 /** One owner for the caption. Empty polls and late history cannot replay a turn. */
 export class VoiceCaptionState {
   private robotId: string | null = null;
@@ -45,7 +49,7 @@ export class VoiceCaptionState {
     const current = this.current;
     const sameTurn = Boolean(current && incoming && utteranceKey(current) === utteranceKey(incoming));
     if (incoming) {
-      const commandAt = Date.parse(incoming.lastCommandAt ?? '');
+      const commandAt = commandReceivedAt(incoming);
       // After an arrival announcement, a slower history read must not bring
       // back the earlier confirmation from before the robot started moving.
       if (!sameTurn && Number.isFinite(commandAt) && commandAt < this.newestCommandAt) incoming = null;
@@ -64,6 +68,7 @@ export class VoiceCaptionState {
     if (sameTurn && current) {
       incoming = {
         ...incoming,
+        latestCommandReceivedAt: incoming.latestCommandReceivedAt ?? current.latestCommandReceivedAt,
         lastCommandAt: Date.parse(current.lastCommandAt ?? '') > Date.parse(incoming.lastCommandAt ?? '')
           ? current.lastCommandAt : incoming.lastCommandAt,
         lastAnswerText: incoming.lastAnswerText || current.lastAnswerText,
@@ -78,7 +83,7 @@ export class VoiceCaptionState {
       this.completedSince = null;
     }
     this.emptySince = null;
-    const commandAt = Date.parse(incoming.lastCommandAt ?? '');
+    const commandAt = commandReceivedAt(incoming);
     if (Number.isFinite(commandAt)) this.newestCommandAt = Math.max(this.newestCommandAt, commandAt);
     if (incoming.status === 'COMPLETED') {
       this.completedSince ??= now;

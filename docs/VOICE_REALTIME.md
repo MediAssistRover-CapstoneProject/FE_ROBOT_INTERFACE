@@ -17,15 +17,15 @@ Bản cập nhật chỉ sửa Robot App tại `D:\Robot app`, sử dụng các 
 
 ## Nhịp cập nhật
 
-Nhịp mục tiêu tính từ lúc bắt đầu lượt trước: 250 ms khi có hội thoại/INTERACT, 700 ms khi chờ, 1.500 ms khi xem bản đồ tự do. Mỗi lượt có timeout 2,5 giây; không chủ động chồng lượt và có backoff khi lỗi. Thời gian mạng và phản hồi server vẫn có thể khiến nhịp thực tế dài hơn mục tiêu.
+Tablet kiểm tra mỗi 250 ms khi có hội thoại hoặc bước INTERACT, mỗi 400 ms khi chờ và mỗi 1.500 ms khi xem bản đồ tự do. Mỗi lượt có thời hạn 2,5 giây. Khi đã biết phiên của robot, tablet dùng thời điểm bắt đầu phiên để thu hẹp truy vấn lịch sử. Trong lúc truy vấn đó còn chờ, tablet tiếp tục kiểm tra lệnh mới của chính phiên đã biết, cách 250 ms sau lần đọc thành công trước. Khi xác định được phiên hiện tại, tablet kết thúc các yêu cầu thừa. Thời gian phản hồi qua mạng cộng thêm vào thời gian chờ này.
 
 ## Giới hạn
 
-App hiển thị sớm nhất khi API đã cung cấp nội dung. Nếu nội dung chỉ xuất hiện trên server sau khi loa nói xong, chỉnh riêng app không thể lấy trước nội dung đó. Bản này không cam kết đồng bộ tuyệt đối hoặc độ trễ 0 ms, không bổ sung kênh WebSocket riêng hay phụ thuộc bản vá Pi.
+Trong luồng hội thoại thông thường, Pi nhận `speech_text` từ AI Voice, chọn lời cuối cùng, phát loa rồi mới ghi `answer_text` với `speech_playback_completed: true` lên BE. Tablet đọc nội dung được phép xem qua `GET /api/v1/voice/commands/{id}`. Vì vậy, chữ của các lượt này có thể hiện sau khi loa nói xong. Để căn chữ theo âm thanh đầu tiên, tablet cần nhận được sự kiện mang lời cuối cùng tại thời điểm Pi bắt đầu phát. [Luồng phát và ghi lịch sử trên Pi](https://github.com/MediAssistRover-CapstoneProject/RASPPI_MAR/blob/69967e5353e6bd8ce72bc2e8af637eca2620e3f7/PI_MAR/pi/mediassist/voice_chat.py#L838-L855)
 
 ## Áp dụng
 
-Cập nhật Robot App theo quy trình đang dùng; với Expo đang chạy có thể tải lại app để nhận source mới. Không phải đổi IP, token hay cấu hình Pi. Theo yêu cầu người dùng, không chạy kiểm thử thêm hoặc thao tác phiên robot đang kết nối sau khi thu hẹp phạm vi.
+Cập nhật Robot App theo quy trình đang dùng. Với Expo đang chạy từ thư mục này, tải lại app để nhận mã mới. Chạy `npm run check` để kiểm tra TypeScript và các tình huống phản hồi chậm trong bộ kiểm thử.
 
 ## Chặn nhấp nháy lời thoại sau khi xem video
 
