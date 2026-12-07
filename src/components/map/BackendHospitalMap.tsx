@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
+  Platform,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -21,6 +22,7 @@ import Svg, {
   Text as SvgText,
 } from 'react-native-svg';
 import Ionicons from '@expo/vector-icons/Ionicons';
+import { API_BASE_URL } from '../../services/api/config';
 import { NavigationGuidanceBanner } from './NavigationGuidanceBanner';
 import {
   computeMapScaleBar,
@@ -299,6 +301,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
 }) => {
   const [isLoadingImage, setIsLoadingImage] = useState(true);
   const [imageFailed, setImageFailed] = useState(false);
+  const [webMapImage, setWebMapImage] = useState<{ source: string; token?: string | null; uri: string } | null>(null);
   const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number } | null>(null);
   const [autoAlign, setAutoAlign] = useState<SlamAutoAlignResult | null>(null);
@@ -336,18 +339,25 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
     if (metadata?.image_url && typeof metadata.image_url === 'string') {
       return metadata.image_url;
     }
-    return `https://mediassistrover.duckdns.org/api/v1/maps/${map.mapId}/image.png`;
+    return `${API_BASE_URL}/api/v1/maps/${encodeURIComponent(map.mapId)}/image.png`;
   }, [customImageUrl, map.mapId, metadata?.image_url]);
 
-  const mapImageSource = useMemo(
-    () => ({
+  const needsAuthenticatedWebImage =
+    Platform.OS === 'web' && Boolean(token) && imageUrl.startsWith(`${API_BASE_URL}/api/v1/maps/`);
+  const mapImageSource = useMemo(() => {
+    if (needsAuthenticatedWebImage) {
+      return webMapImage?.source === imageUrl && webMapImage.token === token
+        ? { uri: webMapImage.uri }
+        : null;
+    }
+    return {
       uri: imageUrl,
       headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-    }),
-    [imageUrl, token]
-  );
+    };
+  }, [imageUrl, needsAuthenticatedWebImage, token, webMapImage]);
 
   useEffect(() => {
+    setWebMapImage(null);
     // Nếu đã có sơ đồ vector /presentation hoặc đang chờ loadMapPackage thì không tải image.png thừa
     if (hasPresentation || skipImageFetch) {
       setIsLoadingImage(false);
@@ -355,6 +365,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
     }
 
     let cancelled = false;
+    let webImageUri: string | undefined;
     setIsLoadingImage(true);
     setImageFailed(false);
     setNaturalSize(null);
@@ -366,9 +377,17 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
         const res = await fetch(imageUrl, {
           headers: token ? { Authorization: `Bearer ${token}` } : {},
         });
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (!cancelled && needsAuthenticatedWebImage) setImageFailed(true);
+          return;
+        }
         const buffer = await res.arrayBuffer();
         if (cancelled) return;
+        if (needsAuthenticatedWebImage) {
+          // Ảnh HTML không thể dùng header Bearer của React Native Image.
+          webImageUri = URL.createObjectURL(new Blob([buffer], { type: 'image/png' }));
+          setWebMapImage({ source: imageUrl, token, uri: webImageUri });
+        }
         const decoded = decodePngGrayscale(new Uint8Array(buffer));
         if (!decoded || cancelled) return;
 
@@ -380,7 +399,9 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
           setIsLoadingImage(false);
         }
       } catch {
-        if (!cancelled && imageUrl && typeof Image.getSizeWithHeaders === 'function') {
+        if (!cancelled && needsAuthenticatedWebImage) {
+          setImageFailed(true);
+        } else if (!cancelled && imageUrl && typeof Image.getSizeWithHeaders === 'function') {
           Image.getSizeWithHeaders(
             imageUrl,
             token ? { Authorization: `Bearer ${token}` } : {},
@@ -406,8 +427,9 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
 
     return () => {
       cancelled = true;
+      if (webImageUri) URL.revokeObjectURL(webImageUri);
     };
-  }, [hasPresentation, imageUrl, map.mapId, skipImageFetch, token]);
+  }, [hasPresentation, imageUrl, map.mapId, needsAuthenticatedWebImage, skipImageFetch, token]);
 
   const visibleEndpoints = useMemo(
     () =>
@@ -972,7 +994,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                 />
               )}
 
-              {!hasPresentation && !skipImageFetch && !imageFailed && (
+              {!hasPresentation && !skipImageFetch && !imageFailed && mapImageSource && (
                 <Image
                   source={mapImageSource}
                   resizeMode="stretch"

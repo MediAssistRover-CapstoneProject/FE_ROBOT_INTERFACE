@@ -918,8 +918,39 @@ class RobotMapService {
   }
 
   /**
-   * Tải toàn bộ cấu hình Map, Zones, Endpoints từ Backend
+   * Đọc đúng giao diện bản đồ đã áp dụng, kể cả khi mapId vẫn giữ nguyên.
+   * null: không có bản đã áp dụng. undefined: chưa xác minh được trạng thái.
    */
+  private async fetchPublishedMapPresentation(
+    mapId: string,
+    token: string | null,
+    signal?: AbortSignal,
+  ): Promise<PresentationDocument | null | undefined> {
+    const response = await fetch(
+      `${REMOTE_API_BASE}/maps/${encodeURIComponent(mapId)}/presentation/published`,
+      {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        cache: 'no-store',
+        signal,
+      },
+    );
+    if (response.status === 404 || response.status === 409) return null;
+    if (!response.ok) return undefined;
+
+    const { source, document } = (await response.json()) as PresentationPublishedResponse;
+    const mapSource = source ?? document?.source ?? null;
+    if (!Array.isArray(document?.features)) return undefined;
+    if (mapSource?.mapId && mapSource.mapId.toLowerCase() !== mapId.toLowerCase()) return undefined;
+    return document.features.length > 0 ? { ...document, source: mapSource } : null;
+  }
+
+  public async loadPublishedMapPresentation(mapId: string, signal: AbortSignal) {
+    const token = await this.getViewerToken();
+    if (!token || signal.aborted) return undefined;
+    return this.fetchPublishedMapPresentation(mapId, token, signal);
+  }
+
+  /** Tải toàn bộ cấu hình Map, Zones, Endpoints từ Backend. */
   public async loadMapPackage(preferredMapId?: string) {
     const token = await this.getViewerToken();
     const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
@@ -1055,44 +1086,15 @@ class RobotMapService {
       }
     }
 
-    // 6. Lấy Presentation Map ưu tiên endpoint /presentation/published (đồng bộ với UI app)
-    const extractPresentation = (raw: any): PresentationDocument | null => {
-      if (!raw || typeof raw !== 'object') return null;
-      const doc =
-        raw?.document ||
-        raw?.published ||
-        raw?.draft ||
-        (Array.isArray(raw?.features) ? raw : null);
-      if (doc && Array.isArray(doc.features) && doc.features.length > 0) {
-        return {
-          ...doc,
-          source: raw?.source ?? doc?.source ?? null,
-        };
-      }
-      return null;
-    };
-
+    // 6. Ở chế độ thật, chỉ dùng bản đã áp dụng hoặc bản đồ gốc.
     try {
-      const publishedRes = await fetch(
-        `${REMOTE_API_BASE}/maps/${activeMap.mapId}/presentation/published`,
-        { headers }
-      );
-      if (publishedRes.ok) {
-        presentation = extractPresentation(await publishedRes.json());
-      } else {
-        const presRes = await fetch(
-          `${REMOTE_API_BASE}/maps/${activeMap.mapId}/presentation`,
-          { headers }
-        );
-        if (presRes.ok) {
-          presentation = extractPresentation(await presRes.json());
-        }
-      }
+      presentation = (await this.fetchPublishedMapPresentation(activeMap.mapId, token)) ?? null;
     } catch {}
 
     const defaultPresentationMapId = (defaultPresentationData as any)?.source?.mapId;
     if (
       !presentation &&
+      !token &&
       defaultPresentationMapId &&
       activeMap.mapId === defaultPresentationMapId
     ) {

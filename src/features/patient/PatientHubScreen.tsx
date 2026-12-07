@@ -67,6 +67,8 @@ import {
 import { colors, radii, spacing } from '../../theme';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Home'>;
+const MAP_PRESENTATION_REFRESH_MS = 15_000;
+const MAP_PRESENTATION_TIMEOUT_MS = 5_000;
 
 export function PatientHubScreen({ route, navigation }: Props) {
   const insets = useSafeAreaInsets();
@@ -335,7 +337,10 @@ export function PatientHubScreen({ route, navigation }: Props) {
           void robotMapService
             .loadMapPackage(desiredMapId)
             .then((pkg) => {
-              if (!mountedRef.current) return;
+              if (!mountedRef.current || pkg.activeMap.mapId.toLowerCase() !== desiredMapId.toLowerCase()) {
+                return;
+              }
+              activeMapIdRef.current = pkg.activeMap.mapId;
               setActiveMap(pkg.activeMap);
               setMapMetadata(pkg.metadata);
               setZones(pkg.zones);
@@ -805,6 +810,42 @@ export function PatientHubScreen({ route, navigation }: Props) {
       alive = false;
     };
   }, [applySnapshotSummary, refreshSecondaryStateInBackground]);
+
+  // Bản đã áp dụng có thể đổi mà không đổi mapId hoặc thông tin định vị của robot.
+  useEffect(() => {
+    const mapId = activeMap.mapId;
+    if (!isMapLoaded || !isFocused || !isAppActive || !authToken || !mapId) return;
+
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let controller: AbortController | undefined;
+
+    async function refreshPresentation() {
+      const request = new AbortController();
+      controller = request;
+      const timeout = setTimeout(() => request.abort(), MAP_PRESENTATION_TIMEOUT_MS);
+      try {
+        const presentation = await robotMapService.loadPublishedMapPresentation(mapId, request.signal);
+        if (!request.signal.aborted && activeMapIdRef.current === mapId && presentation !== undefined) {
+          setPresentationDoc(previous =>
+            JSON.stringify(previous) === JSON.stringify(presentation) ? previous : presentation,
+          );
+        }
+      } catch {
+        // Giữ bản đang hiển thị khi mất kết nối hoặc máy chủ trả lỗi tạm thời.
+      } finally {
+        clearTimeout(timeout);
+        if (!stopped) timer = setTimeout(refreshPresentation, MAP_PRESENTATION_REFRESH_MS);
+      }
+    }
+
+    void refreshPresentation();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      controller?.abort();
+    };
+  }, [activeMap.mapId, authToken, isAppActive, isFocused, isMapLoaded]);
 
   // Luồng SSE thời gian thực duy nhất GET /api/v1/robots/{id}/stream + fallback poll có kiểm soát
   useEffect(() => {

@@ -669,7 +669,33 @@ describe('robotMapService.loadMapPackage', () => {
     expect(pkg.presentation?.source?.widthPx).toBe(154);
   });
 
-  it('returns null presentation when a map has neither /presentation/published nor /presentation', async () => {
+  it('reads a newer published presentation for the same map without using a cached response', async () => {
+    const mapId = 'test-map';
+    vi.spyOn(robotMapService, 'getViewerToken').mockResolvedValue('viewer-token');
+    const publication = (revision: number, label: string) => ({
+      revision,
+      source: { mapId },
+      document: { features: [{ id: 'room-1', type: 'LABEL', label, points: [{ x: 1, y: 2 }] }] },
+    });
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(publication(3, 'Phòng cũ')))
+      .mockResolvedValueOnce(jsonResponse(publication(4, 'Phòng mới')))
+      .mockResolvedValueOnce(jsonResponse({}, 503))
+      .mockResolvedValueOnce(jsonResponse({}, 404));
+    global.fetch = fetchMock;
+    const { signal } = new AbortController();
+
+    expect((await robotMapService.loadPublishedMapPresentation(mapId, signal))?.features[0]?.label).toBe('Phòng cũ');
+    expect((await robotMapService.loadPublishedMapPresentation(mapId, signal))?.features[0]?.label).toBe('Phòng mới');
+    expect(await robotMapService.loadPublishedMapPresentation(mapId, signal)).toBeUndefined();
+    expect(await robotMapService.loadPublishedMapPresentation(mapId, signal)).toBeNull();
+    expect(fetchMock.mock.calls).toEqual(Array.from({ length: 4 }, () => [
+      `${REMOTE_API_BASE}/maps/${mapId}/presentation/published`,
+      { headers: { Authorization: 'Bearer viewer-token' }, cache: 'no-store', signal },
+    ]));
+  });
+
+  it('uses the original map if no published presentation exists, even when a draft is available', async () => {
     const mapId = 'custom-map-without-pres';
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -690,6 +716,9 @@ describe('robotMapService.loadMapPackage', () => {
       if (url === `${REMOTE_API_BASE}/maps/${mapId}/image-metadata`) {
         return jsonResponse({ width_px: 120, height_px: 120 });
       }
+      if (url === `${REMOTE_API_BASE}/maps/${mapId}/presentation`) {
+        return jsonResponse({ draft: { features: [{ id: 'draft-only' }] } });
+      }
       return jsonResponse({}, 404);
     });
     global.fetch = fetchMock;
@@ -697,6 +726,7 @@ describe('robotMapService.loadMapPackage', () => {
     const pkg = await robotMapService.loadMapPackage(mapId);
     expect(pkg.activeMap.mapId).toBe(mapId);
     expect(pkg.presentation).toBeNull();
+    expect(fetchMock.mock.calls.map(([url]) => url)).not.toContain(`${REMOTE_API_BASE}/maps/${mapId}/presentation`);
   });
 
   it('resolves existing published NAVIGATION workflow and dispatches navigation only when IDLE without active job', async () => {
