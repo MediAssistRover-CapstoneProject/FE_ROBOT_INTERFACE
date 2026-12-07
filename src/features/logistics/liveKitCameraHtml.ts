@@ -34,7 +34,7 @@ export function buildDeliveryCameraWebViewHtml(params: {
   }
   video {
     width: 100%; height: 100%;
-    object-fit: contain;
+    object-fit: cover;
     background: #04131E;
   }
 </style>

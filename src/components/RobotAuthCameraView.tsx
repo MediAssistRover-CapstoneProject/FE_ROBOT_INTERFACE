@@ -1,10 +1,12 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
@@ -22,7 +24,7 @@ interface RobotAuthCameraViewProps {
   mode: 'qr' | 'face';
   testID: string;
   preview: CameraPreviewState;
-  title: string;
+  participant?: 'sender' | 'receiver';
   remainingSec: number | null;
   elapsedSec?: number | null;
   statusText: string;
@@ -48,7 +50,7 @@ export function RobotAuthCameraView({
   mode,
   testID,
   preview: receivedPreview,
-  title,
+  participant,
   remainingSec,
   elapsedSec,
   statusText,
@@ -63,6 +65,10 @@ export function RobotAuthCameraView({
   onLiveStreamMessage,
   onLiveStreamError,
 }: RobotAuthCameraViewProps) {
+  const { width, height } = useWindowDimensions();
+  const sideBySide = width >= 600 && width >= height;
+  const compact = !sideBySide || height < 460;
+  const [frame, setFrame] = useState({ width: 0, height: 0 });
   const webViewRef = useRef<{
     postMessage?: (message: string) => void;
     injectJavaScript?: (script: string) => void;
@@ -124,114 +130,134 @@ export function RobotAuthCameraView({
   const disconnected = isOffline || preview.feedStatus === 'network_error';
   const isStale = preview.feedStatus === 'stale';
   const isUnavailable = preview.feedStatus === 'unavailable_endpoint';
-  const feedLabel = expired ? 'Phiên quét đã hết hạn' : getCameraFeedLabel(preview.feedStatus, isOffline);
-  const instruction = mode === 'qr'
-    ? 'Đưa mã QR trên điện thoại vào khung camera'
-    : 'Vui lòng nhìn vào camera trên thân robot';
+  const isQr = mode === 'qr';
+  const title = isQr ? 'Quét mã QR' : 'Xác thực khuôn mặt';
+  const scanIcon = isQr ? 'qr-code-outline' : 'person-outline';
+  const instruction = isQr ? 'Đưa mã QR vào khung' : 'Nhìn thẳng vào camera';
+  const hint = isQr
+    ? participant === 'sender'
+      ? 'Người gửi mở mã QR trong app Staff.'
+      : participant === 'receiver'
+        ? 'Người nhận mở mã QR trong app Staff.'
+        : 'Mở mã QR trong app Staff.'
+    : participant === 'sender'
+      ? 'Người gửi giữ khuôn mặt trong khung.'
+      : 'Giữ khuôn mặt trong khung.';
   const showRejection = !expired && !isOffline && !!rejectionMessage;
-
-  const placeholderTitle = expired
-    ? 'Phiên xác thực đã hết hạn'
-    : disconnected
-      ? 'Mất kết nối camera robot'
-      : isStale
-        ? 'Mất hình ảnh hoặc khung hình bị đứng'
-        : isUnavailable
-          ? 'Chưa có luồng camera từ robot'
-          : 'Đang kết nối camera robot';
-
-  const placeholderMessage = expired
-    ? 'Vui lòng chờ hệ thống cập nhật trạng thái.'
-    : disconnected
-      ? preview.errorMessage || 'Không thể kết nối tới máy chủ camera. Vui lòng thử kết nối lại.'
-      : isStale
-        ? preview.errorMessage || 'Camera robot tạm ngừng cập nhật. Vui lòng thử kết nối lại.'
-        : isUnavailable
-          ? preview.errorMessage || 'Máy chủ chưa cung cấp luồng hình ảnh cho phiên xác thực này.'
-          : instruction;
-
-  const canReconnect = Boolean(onReconnect && !expired && (disconnected || isStale || isUnavailable));
-  const dotColor = disconnected || expired || isUnavailable
-    ? '#F87171'
-    : isLive
-      ? '#4ADE80'
-      : '#FCD34D';
+  const cameraProblem = disconnected || isStale || isUnavailable;
+  const feedState = !isLive && preview.feedStatus === 'live' ? 'connecting' : preview.feedStatus;
+  const feedLabel = getCameraFeedLabel(feedState, isOffline);
+  const canReconnect = cameraProblem && !expired && Boolean(onReconnect);
+  const guideSize = Math.min(frame.width * 0.64, frame.height * 0.65, 340);
+  const showRemaining = remainingSec !== null && Number.isFinite(remainingSec);
+  const timerSeconds = showRemaining ? remainingSec : elapsedSec;
+  const timerText = timerSeconds != null && Number.isFinite(timerSeconds) ? formatClock(timerSeconds) : null;
 
   return (
     <View style={styles.root} testID={testID}>
-      <View testID={`${mode}-camera-frame`} style={styles.cameraFrame}>
-        {shouldMountStream && liveStreamHtml ? (
-          <View style={styles.streamLayer}>
-            {Platform.OS === 'web' ? (
-              React.createElement('iframe', {
-                key: liveStreamKey || 'live-stream-web',
-                srcDoc: liveStreamHtml,
-                title: 'Hình ảnh camera trên thân robot',
-                allow: 'autoplay',
-                style: {
-                  width: '100%',
-                  height: '100%',
-                  border: 'none',
-                  backgroundColor: colors.darkDeepBg,
-                },
-              })
-            ) : (
-              <WebView
-                ref={(node: any) => {
-                  webViewRef.current = node;
-                }}
-                key={liveStreamKey || 'live-stream-native'}
-                source={{ html: liveStreamHtml, baseUrl: 'https://mediassistrover.duckdns.org' }}
-                containerStyle={styles.streamWebViewContainer}
-                style={styles.streamWebView}
-                originWhitelist={['*']}
-                javaScriptEnabled
-                domStorageEnabled
-                thirdPartyCookiesEnabled
-                scrollEnabled={false}
-                bounces={false}
-                mediaPlaybackRequiresUserAction={false}
-                allowsInlineMediaPlayback
-                allowsFullscreenVideo={false}
-                mediaCapturePermissionGrantType="deny"
-                onShouldStartLoadWithRequest={() => true}
-                onMessage={(e) => onLiveStreamMessage?.(e.nativeEvent.data)}
-                onError={(e) => {
-                  if (e?.nativeEvent?.code === -999) return;
-                  onLiveStreamError?.(e?.nativeEvent?.description || 'Lỗi kết nối WebView camera.');
-                }}
-              />
-            )}
+      <View style={[styles.header, compact && styles.headerCompact]}>
+        <View style={styles.heading}>
+          <Ionicons name={scanIcon} size={compact ? 22 : 30} color={palette.accent} accessible={false} />
+          <AppText accessibilityRole="header" style={[styles.title, compact && styles.titleCompact]}>{title}</AppText>
+        </View>
+        {timerText ? (
+          <View style={styles.timer}>
+            <AppText style={styles.timerLabel}>{showRemaining ? 'Còn' : 'Đã quét'}</AppText>
+            <AppText
+              style={[styles.timerValue, compact && styles.timerValueCompact, expired && styles.expiredTimer]}
+              testID={showRemaining ? `${mode}-remaining-timer` : undefined}
+            >
+              {timerText}
+            </AppText>
           </View>
-        ) : isLive && preview.dataUri ? (
-          <Image
-            source={{ uri: preview.dataUri }}
-            style={styles.cameraImage}
-            resizeMode="contain"
-            accessibilityLabel="Hình ảnh camera trên thân robot"
-            testID={`${mode}-camera-preview`}
-          />
         ) : null}
-
-        {!isLive ? (
-          <View
-            pointerEvents={canReconnect ? 'auto' : 'box-none'}
-            style={[styles.placeholderOverlay, shouldMountStream && styles.placeholderConnectingOpaque]}
-          >
-            <View style={styles.placeholder}>
-              {expired ? (
-                <Ionicons name="time-outline" size={52} color="#FCD34D" />
-              ) : disconnected ? (
-                <Ionicons name="cloud-offline-outline" size={52} color="#F87171" />
-              ) : isStale ? (
-                <Ionicons name="videocam-off-outline" size={52} color="#FCD34D" />
-              ) : isUnavailable ? (
-                <Ionicons name="videocam-off-outline" size={52} color="#F87171" />
+      </View>
+      <View style={[styles.body, sideBySide && styles.bodyLandscape]}>
+        <View
+          testID={`${mode}-camera-frame`}
+          style={styles.cameraFrame}
+          onLayout={({ nativeEvent: { layout } }) => {
+            const { width: frameWidth, height: frameHeight } = layout;
+            setFrame(previous => previous.width === frameWidth && previous.height === frameHeight
+              ? previous : { width: frameWidth, height: frameHeight });
+          }}
+        >
+          {shouldMountStream && liveStreamHtml ? (
+            <View style={styles.streamLayer} pointerEvents="none">
+              {Platform.OS === 'web' ? (
+                React.createElement('iframe', {
+                  key: liveStreamKey || 'live-stream-web',
+                  srcDoc: liveStreamHtml,
+                  title: 'Hình ảnh camera trên thân robot',
+                  allow: 'autoplay',
+                  style: {
+                    width: '100%',
+                    height: '100%',
+                    border: 'none',
+                    backgroundColor: palette.camera,
+                    pointerEvents: 'none',
+                  },
+                })
               ) : (
-                <ActivityIndicator size="large" color="#38BDF8" />
+                <WebView
+                  ref={(node: any) => {
+                    webViewRef.current = node;
+                  }}
+                  key={liveStreamKey || 'live-stream-native'}
+                  source={{ html: liveStreamHtml, baseUrl: 'https://mediassistrover.duckdns.org' }}
+                  containerStyle={styles.streamWebViewContainer}
+                  style={styles.streamWebView}
+                  originWhitelist={['*']}
+                  javaScriptEnabled
+                  domStorageEnabled
+                  thirdPartyCookiesEnabled
+                  scrollEnabled={false}
+                  bounces={false}
+                  mediaPlaybackRequiresUserAction={false}
+                  allowsInlineMediaPlayback
+                  allowsFullscreenVideo={false}
+                  mediaCapturePermissionGrantType="deny"
+                  onShouldStartLoadWithRequest={() => true}
+                  onMessage={(e) => onLiveStreamMessage?.(e.nativeEvent.data)}
+                  onError={(e) => {
+                    if (e?.nativeEvent?.code === -999) return;
+                    onLiveStreamError?.(e?.nativeEvent?.description || 'Lỗi kết nối WebView camera.');
+                  }}
+                />
               )}
-              <AppText style={styles.placeholderTitle}>{placeholderTitle}</AppText>
-              <AppText style={styles.placeholderMessage}>{placeholderMessage}</AppText>
+            </View>
+          ) : isLive && preview.dataUri ? (
+            <Image
+              source={{ uri: preview.dataUri }}
+              style={styles.cameraImage}
+              resizeMode="cover"
+              accessibilityLabel="Hình ảnh camera trên thân robot"
+              testID={`${mode}-camera-preview`}
+            />
+          ) : null}
+
+          {isLive ? (
+            <>
+              <View style={[StyleSheet.absoluteFill, styles.reticleOverlay]} pointerEvents="none">
+                <View testID={`${mode}-scan-guide`} style={{ width: isQr ? guideSize : guideSize * 0.82, height: guideSize }}>
+                  <View style={[styles.corner, styles.topLeft]} />
+                  <View style={[styles.corner, styles.topRight]} />
+                  <View style={[styles.corner, styles.bottomLeft]} />
+                  <View style={[styles.corner, styles.bottomRight]} />
+                </View>
+              </View>
+              <View style={styles.feedStatus} pointerEvents="none" testID={`${mode}-camera-feed-pill`}>
+                <View style={styles.liveDot} />
+                <AppText style={styles.feedLabel}>{feedLabel}</AppText>
+              </View>
+            </>
+          ) : (
+            <View style={[StyleSheet.absoluteFill, styles.placeholderOverlay]} pointerEvents={canReconnect ? 'box-none' : 'none'}>
+              {expired || cameraProblem ? (
+                <Ionicons name={expired ? 'time-outline' : 'videocam-off-outline'} size={compact ? 30 : 42}
+                  color={expired || isStale ? '#FCD34D' : '#FCA5A5'} accessible={false} />
+              ) : <ActivityIndicator size={compact ? 'small' : 'large'} color="#67E8F9" />}
+              <AppText style={styles.placeholderTitle}>{expired ? 'Phiên quét đã hết hạn' : feedLabel}</AppText>
               {canReconnect ? (
                 <Pressable
                   onPress={onReconnect}
@@ -240,162 +266,139 @@ export function RobotAuthCameraView({
                   accessibilityLabel="Kết nối lại camera robot"
                   style={({ pressed }) => [styles.reconnectBtn, pressed && styles.reconnectBtnPressed]}
                 >
-                  <Ionicons name="refresh-outline" size={18} color="#FFFFFF" />
+                  <Ionicons name="refresh-outline" size={18} color={palette.accent} accessible={false} />
                   <AppText style={styles.reconnectBtnText}>Kết nối lại</AppText>
                 </Pressable>
               ) : null}
             </View>
-          </View>
-        ) : null}
-
-        {isLive ? (
-          <View style={styles.reticleOverlay} pointerEvents="none">
-            <View style={styles.reticle}>
-              <View style={[styles.corner, styles.topLeft]} />
-              <View style={[styles.corner, styles.topRight]} />
-              <View style={[styles.corner, styles.bottomLeft]} />
-              <View style={[styles.corner, styles.bottomRight]} />
-            </View>
-          </View>
-        ) : null}
-
-        <View style={styles.header} pointerEvents="none">
-          <View style={styles.heading}>
-            <AppText style={styles.title} numberOfLines={1}>{title}</AppText>
-            <View style={styles.feedStatus} testID={`${mode}-camera-feed-pill`}>
-              <View style={[styles.dot, { backgroundColor: dotColor }]} />
-              <AppText style={styles.feedLabel}>{feedLabel}</AppText>
-            </View>
-          </View>
-          <View style={styles.timers}>
-            {elapsedSec != null && Number.isFinite(elapsedSec) ? (
-              <AppText style={styles.elapsed}>Đã quét {formatClock(elapsedSec)}</AppText>
-            ) : null}
-            {remainingSec !== null && Number.isFinite(remainingSec) ? (
-              <AppText style={styles.remaining} testID={`${mode}-remaining-timer`}>
-                Còn {formatClock(remainingSec)}
-              </AppText>
-            ) : null}
-          </View>
-        </View>
-      </View>
-      <View style={[styles.footer, showRejection && styles.rejectionPanel]}
-        testID={`${mode}-scan-feedback`}>
-        <Ionicons name={showRejection ? 'alert-circle-outline' : expired ? 'time-outline' : mode === 'qr' ? 'qr-code-outline' : 'person-outline'}
-          size={26} color={showRejection ? colors.dangerDark : colors.heroSurface} accessible={false} />
-        <View style={styles.feedbackBody}>
-          {showRejection ? (
-            <View accessibilityRole="alert" accessibilityLiveRegion="polite">
-              <AppText style={styles.rejectionLabel}>{attemptNo ? `Lần quét ${attemptNo}` : 'Phản hồi xác thực'}</AppText>
-              <AppText style={styles.rejectionMessage}>{rejectionMessage}</AppText>
-            </View>
-          ) : (
-            <>
-              <AppText style={styles.instruction}>{expired ? 'Đã hết thời gian xác thực' : instruction}</AppText>
-              <AppText style={styles.status} accessibilityLiveRegion="polite">
-                {expired ? 'Đang chờ robot chuyển bước.' : feedbackMessage || statusText}
-              </AppText>
-            </>
           )}
+        </View>
+        <View style={[styles.guidance, sideBySide && styles.guidanceLandscape]} testID={`${mode}-scan-feedback`}>
+          <ScrollView
+            style={styles.guidanceScroll}
+            contentContainerStyle={[styles.guidanceContent, compact && styles.guidanceCompact]}
+            showsVerticalScrollIndicator={false}
+          >
+            <Ionicons name={expired ? 'time-outline' : scanIcon} size={compact ? 30 : 54} color={palette.accent} accessible={false} />
+            <View style={styles.instructions}>
+              <AppText style={[styles.instruction, compact && styles.instructionCompact]}>
+                {expired ? 'Đã hết thời gian xác thực' : instruction}
+              </AppText>
+              {!expired && <AppText style={[styles.hint, compact && styles.hintCompact]}>{hint}</AppText>}
+            </View>
+            {showRejection ? (
+              <View style={styles.rejectionPanel} accessibilityRole="alert" accessibilityLiveRegion="polite">
+                <AppText style={styles.rejectionLabel}>{attemptNo ? `Lần quét ${attemptNo}` : 'Phản hồi xác thực'}</AppText>
+                <AppText style={styles.rejectionMessage}>{rejectionMessage}</AppText>
+              </View>
+            ) : (
+              <View style={styles.statusRow}>
+                <View style={[styles.statusDot, (expired || cameraProblem) && styles.warningDot]} />
+                <AppText style={[styles.status, compact && styles.statusCompact]} accessibilityLiveRegion="polite">
+                  {expired ? 'Đang chờ robot chuyển bước.'
+                    : cameraProblem ? preview.errorMessage || feedLabel
+                    : feedbackMessage || statusText}
+                </AppText>
+              </View>
+            )}
+          </ScrollView>
         </View>
       </View>
     </View>
   );
 }
 
+const palette = {
+  ink: '#101F30',
+  muted: '#475968',
+  accent: '#006B7D',
+  camera: '#04131E',
+  panel: '#E8F2F7',
+  line: '#BED4E0',
+};
+
 const styles = StyleSheet.create({
-  root: { flex: 1, alignSelf: 'stretch', backgroundColor: colors.background },
+  root: {
+    flex: 1, alignSelf: 'stretch', backgroundColor: colors.surface,
+    borderRadius: radii.lg, borderWidth: 1, borderColor: palette.line, overflow: 'hidden',
+  },
+  header: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    gap: spacing.lg, paddingHorizontal: spacing.xxl, paddingVertical: spacing.lg,
+    borderBottomColor: palette.line, borderBottomWidth: 1,
+  },
+  headerCompact: { paddingHorizontal: spacing.md, paddingVertical: spacing.sm, gap: spacing.sm },
+  heading: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
+  title: { flexShrink: 1, color: palette.ink, fontSize: 30, lineHeight: 36, fontWeight: '800' },
+  titleCompact: { fontSize: 19, lineHeight: 25 },
+  timer: { flexDirection: 'row', alignItems: 'baseline', gap: spacing.xs },
+  timerLabel: { color: palette.muted, fontSize: 14, lineHeight: 20, fontWeight: '600' },
+  timerValue: { color: palette.ink, fontSize: 30, lineHeight: 36, fontWeight: '800', fontVariant: ['tabular-nums'] },
+  timerValueCompact: { fontSize: 21, lineHeight: 26 },
+  expiredTimer: { color: colors.dangerDark },
+  body: { flex: 1, minHeight: 0 },
+  bodyLandscape: { flexDirection: 'row' },
   cameraFrame: {
-    flex: 1,
-    backgroundColor: colors.darkDeepBg,
-    borderRadius: radii.xl,
-    borderWidth: 2,
-    borderColor: colors.heroNestedBg,
-    overflow: 'hidden',
-    justifyContent: 'center',
-    alignItems: 'center',
+    flex: 1.28, minHeight: 0, minWidth: 0, backgroundColor: palette.camera, overflow: 'hidden',
   },
   streamLayer: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    zIndex: 1,
-    backgroundColor: colors.darkDeepBg,
+    position: 'absolute', top: 0, right: 0, bottom: 0, left: 0,
+    backgroundColor: palette.camera,
   },
   streamWebViewContainer: {
-    flex: 1,
-    width: '100%',
-    height: '100%',
-    backgroundColor: colors.darkDeepBg,
+    flex: 1, width: '100%', height: '100%', backgroundColor: palette.camera,
   },
   streamWebView: {
-    flex: 1,
-    width: '100%',
-    height: '100%',
-    backgroundColor: colors.darkDeepBg,
+    flex: 1, width: '100%', height: '100%', backgroundColor: palette.camera,
   },
   cameraImage: { width: '100%', height: '100%' },
   placeholderOverlay: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    zIndex: 2,
-    justifyContent: 'center',
-    alignItems: 'center',
+    justifyContent: 'center', alignItems: 'center',
+    backgroundColor: 'rgba(4, 19, 30, 0.9)', gap: spacing.sm, paddingHorizontal: spacing.lg,
   },
-  placeholderConnectingOpaque: {
-    backgroundColor: 'rgba(4, 19, 30, 0.72)',
-  },
-  placeholder: { maxWidth: 540, paddingHorizontal: spacing.xxl, alignItems: 'center', gap: spacing.md },
-  placeholderTitle: { color: '#F8FAFC', fontSize: 20, fontWeight: '700', textAlign: 'center' },
-  placeholderMessage: { color: '#CBD5E1', fontSize: 15, textAlign: 'center', lineHeight: 21 },
-  reconnectBtn: {
-    marginTop: spacing.sm,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    backgroundColor: '#0284C7',
-    borderWidth: 1,
-    borderColor: '#38BDF8',
-    borderRadius: radii.md,
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.sm,
-  },
-  reconnectBtnPressed: { opacity: 0.85 },
-  reconnectBtnText: { color: '#FFFFFF', fontSize: 14, fontWeight: '700' },
-  reticleOverlay: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, zIndex: 3, alignItems: 'center', justifyContent: 'center' },
-  reticle: { width: 240, height: 240, maxWidth: '65%', maxHeight: '60%' },
+  placeholderTitle: { color: colors.surface, fontSize: 16, lineHeight: 22, fontWeight: '700', textAlign: 'center' },
+  reticleOverlay: { alignItems: 'center', justifyContent: 'center' },
   corner: { position: 'absolute', width: 28, height: 28, borderColor: '#67E8F9' },
   topLeft: { top: 0, left: 0, borderTopWidth: 4, borderLeftWidth: 4, borderTopLeftRadius: 8 },
   topRight: { top: 0, right: 0, borderTopWidth: 4, borderRightWidth: 4, borderTopRightRadius: 8 },
   bottomLeft: { bottom: 0, left: 0, borderBottomWidth: 4, borderLeftWidth: 4, borderBottomLeftRadius: 8 },
   bottomRight: { bottom: 0, right: 0, borderBottomWidth: 4, borderRightWidth: 4, borderBottomRightRadius: 8 },
-  header: {
-    position: 'absolute', top: 0, left: 0, right: 0, zIndex: 4,
-    backgroundColor: 'rgba(10, 41, 59, 0.90)',
-    padding: spacing.lg, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: spacing.md,
+  feedStatus: {
+    position: 'absolute', bottom: spacing.sm, left: spacing.sm,
+    flexDirection: 'row', alignItems: 'center', gap: spacing.sm, borderRadius: radii.pill,
+    backgroundColor: 'rgba(4, 28, 41, 0.9)', paddingHorizontal: spacing.md, paddingVertical: spacing.xs,
   },
-  heading: { flex: 1, gap: spacing.xs },
-  title: { color: '#FFFFFF', fontSize: 15, fontWeight: '800' },
-  feedStatus: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
-  dot: { width: 8, height: 8, borderRadius: 4 },
-  feedLabel: { color: '#E0F2FE', fontSize: 12, fontWeight: '600', flexShrink: 1 },
-  timers: { alignItems: 'flex-end', gap: spacing.xs },
-  elapsed: { color: '#CBD5E1', fontSize: 12 },
-  remaining: { color: '#FFFFFF', fontSize: 18, fontWeight: '800' },
-  footer: {
-    flexShrink: 0, flexDirection: 'row', alignItems: 'center', gap: spacing.md,
-    marginTop: spacing.sm, paddingVertical: spacing.md, paddingHorizontal: spacing.lg,
-    backgroundColor: colors.surface, borderRadius: radii.md, borderWidth: 1, borderColor: colors.border,
+  liveDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#4ADE80' },
+  feedLabel: { color: colors.surface, fontSize: 13, lineHeight: 18, fontWeight: '600' },
+  guidance: {
+    flex: 1, minWidth: 0, minHeight: 0, paddingBottom: 88, backgroundColor: palette.panel,
+    borderTopColor: palette.line, borderTopWidth: 1,
   },
-  feedbackBody: { flex: 1, minWidth: 0 },
-  rejectionPanel: { backgroundColor: colors.dangerSurface, borderColor: '#F2B8BB' },
+  guidanceLandscape: { borderTopWidth: 0, borderLeftWidth: 1, borderLeftColor: palette.line },
+  guidanceScroll: { flex: 1 },
+  guidanceContent: { flexGrow: 1, justifyContent: 'center', gap: spacing.lg, padding: spacing.xxl },
+  guidanceCompact: { gap: spacing.sm, padding: spacing.md },
+  instructions: { gap: spacing.xs },
+  instruction: { color: palette.ink, fontSize: 28, lineHeight: 34, fontWeight: '800' },
+  instructionCompact: { fontSize: 20, lineHeight: 25 },
+  hint: { color: palette.muted, fontSize: 18, lineHeight: 25 },
+  hintCompact: { fontSize: 14, lineHeight: 19 },
+  statusRow: { flexDirection: 'row', alignItems: 'flex-start', gap: spacing.sm },
+  statusDot: { width: 10, height: 10, marginTop: 6, borderRadius: 5, backgroundColor: palette.accent },
+  warningDot: { backgroundColor: colors.warningText },
+  status: { flex: 1, color: palette.ink, fontSize: 17, lineHeight: 23, fontWeight: '600' },
+  statusCompact: { fontSize: 14, lineHeight: 20 },
+  rejectionPanel: {
+    backgroundColor: colors.dangerSurface, borderColor: '#F2B8BB', borderWidth: 1,
+    borderRadius: radii.sm, padding: spacing.sm, gap: 2,
+  },
   rejectionLabel: { color: colors.dangerDark, fontSize: 13, lineHeight: 18, fontWeight: '600' },
-  rejectionMessage: { color: colors.dangerDark, fontSize: 18, lineHeight: 25, fontWeight: '700' },
-  instruction: { color: colors.textPrimary, fontSize: 18, lineHeight: 25, fontWeight: '700' },
-  status: { color: colors.textSecondary, fontSize: 14, lineHeight: 20 },
+  rejectionMessage: { color: colors.dangerDark, fontSize: 15, lineHeight: 21, fontWeight: '700' },
+  reconnectBtn: {
+    minHeight: 44, flexDirection: 'row', alignItems: 'center',
+    gap: spacing.sm, borderRadius: radii.sm, borderWidth: 1, borderColor: palette.accent,
+    paddingHorizontal: spacing.md, backgroundColor: colors.surface,
+  },
+  reconnectBtnPressed: { opacity: 0.8 },
+  reconnectBtnText: { color: palette.accent, fontSize: 14, lineHeight: 20, fontWeight: '700' },
 });

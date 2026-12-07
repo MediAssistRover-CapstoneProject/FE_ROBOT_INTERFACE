@@ -50,8 +50,8 @@ const EXPIRED_DISMISS_MS = 2_200;
 function getFaceStatusLabel(state: FaceAuthViewState): string {
   if (state.phase === 'expired') return 'Phiên quét đã hết hạn';
   if (state.phase === 'cancelled' || state.phase === 'step_changed') return 'Phiên quét đã dừng';
-  if (state.phase === 'verifying') return 'Đang xác thực khuôn mặt';
-  if (state.phase === 'scanning' && state.sessionId) return 'Đang quét khuôn mặt người nhận';
+  if (state.phase === 'verifying') return 'Đang xác thực';
+  if (state.phase === 'scanning' && state.sessionId) return 'Đang quét khuôn mặt';
   return 'Đang chờ phiên xác thực';
 }
 
@@ -273,9 +273,6 @@ export function FaceVerificationScreen({
   }
 
   const isSender = viewState.purpose === 'DELIVERY_SENDER';
-  const legLabel = isSender
-    ? 'XÁC THỰC KHUÔN MẶT NGƯỜI GỬI'
-    : 'XÁC THỰC KHUÔN MẶT NGƯỜI NHẬN HÀNG';
   const roleLabel = isSender ? 'NHÂN VIÊN GỬI HÀNG' : 'NGƯỜI NHẬN HÀNG';
   const staffDisplay =
     viewState.expectedPersonName ||
@@ -306,7 +303,7 @@ export function FaceVerificationScreen({
       mode="face"
       testID="face-verify-wait-screen"
       preview={previewState}
-      title={legLabel}
+      participant={isSender ? 'sender' : 'receiver'}
       remainingSec={viewState.remainingSec}
       elapsedSec={viewState.elapsedSec}
       statusText={getFaceStatusLabel(viewState)}

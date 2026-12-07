@@ -75,12 +75,12 @@ export function QrStaffCameraOverlay({
   const onDismissRef = useRef(onDismiss);
   onDismissRef.current = onDismiss;
 
-  const legLabel =
+  const participant =
     purpose === 'DELIVERY_SENDER' || stepCode?.toUpperCase().includes('SENDER')
-      ? 'XÁC THỰC QR NGƯỜI GỬI'
+      ? 'sender'
       : purpose === 'DELIVERY_RECEIVER' || stepCode?.toUpperCase().includes('RECEIVER')
-        ? 'XÁC THỰC QR NGƯỜI NHẬN'
-        : 'CHỜ STAFF QUÉT MÃ QR';
+        ? 'receiver'
+        : undefined;
 
   useEffect(() => {
     setEffectiveExpiresAt(expiresAt ?? null);
@@ -276,9 +276,9 @@ export function QrStaffCameraOverlay({
       mode="qr"
       testID="qr-camera-wait-screen"
       preview={previewState}
-      title={legLabel}
+      participant={participant}
       remainingSec={remainingSec}
-      statusText="Đang chờ robot xác thực mã QR"
+      statusText="Đang chờ mã QR"
       rejectionMessage={attempt ? qrRejectionText(attempt.reason) ?? 'Mã QR chưa được chấp nhận. Vui lòng thử lại.' : feedback}
       attemptNo={attempt?.attemptNo}
       expired={isExpired}
