@@ -207,8 +207,8 @@ export function SosCallScreen({ route, navigation }: Props) {
       case 'ACKNOWLEDGED':
         return {
           title: 'Nhân viên y tế đã tiếp nhận sự cố',
-          subtitle: 'Điều dưỡng trực đã nhận tín hiệu (ACK) · Đang chuẩn bị hỗ trợ',
-          badgeText: 'SỰ CỐ: Đã tiếp nhận (ACK)',
+          subtitle: 'Đang chuẩn bị hỗ trợ',
+          badgeText: 'SỰ CỐ: Đã tiếp nhận',
           badgeColor: colors.successText,
           isWorking: false,
         };
