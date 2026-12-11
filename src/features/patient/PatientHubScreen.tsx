@@ -15,6 +15,7 @@ import { RootStackParamList } from '../../app/navigation';
 import { AppText } from '../../components/ui';
 import { DraggableSosButton } from '../../components/DraggableSosButton';
 import { QrStaffCameraOverlay } from '../../components/QrStaffCameraOverlay';
+import { useRobotConnectionPrompt } from '../home/RobotConnection';
 import { RobotFaceView } from './components/RobotFaceView';
 import { VoiceCaptionState } from './voiceCaptionState';
 import {
@@ -75,6 +76,8 @@ const MAP_PRESENTATION_TIMEOUT_MS = 5_000;
 export function PatientHubScreen({ route, navigation }: Props) {
   const insets = useSafeAreaInsets();
   const isFocused = useIsFocused();
+  const requestConnection = useRobotConnectionPrompt();
+  const connectionReady = !requestConnection;
   const [rootBounds, setRootBounds] = useState<{ width: number; height: number }>({
     width: 0,
     height: 0,
@@ -83,16 +86,16 @@ export function PatientHubScreen({ route, navigation }: Props) {
   // Theo dõi trạng thái foreground của ứng dụng để tạm dừng poll khi xuống nền và làm mới Device JWT khi quay lại
   const [isAppActive, setIsAppActive] = useState<boolean>(AppState.currentState === 'active');
   useEffect(() => {
-    void apiClient.refreshDeviceTokenIfNeeded();
+    if (connectionReady) void apiClient.refreshDeviceTokenIfNeeded();
     const subscription = AppState.addEventListener('change', (nextState) => {
       const active = nextState === 'active';
       setIsAppActive(active);
-      if (active) {
+      if (active && connectionReady) {
         void apiClient.refreshDeviceTokenIfNeeded();
       }
     });
     return () => subscription.remove();
-  }, []);
+  }, [connectionReady]);
 
   // Khóa cứng màn hình xoay ngang (Landscape HMI)
   useEffect(() => {
@@ -173,7 +176,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
   const voiceCaptionStateRef = useRef(new VoiceCaptionState());
   const activeVoiceRef = useRef<ActiveVoiceInteractionSummary | null>(null);
   const [faceClockNowMs, setFaceClockNowMs] = useState<number>(() => getServerNowMs());
-  const [mqttConnected, setMqttConnected] = useState<boolean>(true);
+  const [mqttConnected, setMqttConnected] = useState(connectionReady);
   const [manualMapInIdle, setManualMapInIdle] = useState<boolean>(false);
   const manualMapInIdleRef = useRef<boolean>(false);
   manualMapInIdleRef.current = manualMapInIdle;
@@ -778,6 +781,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
 
   // Tải gói dữ liệu Bản đồ lúc khởi tạo (tái sử dụng snapshot ban đầu, tránh gọi trùng)
   useEffect(() => {
+    if (!connectionReady) return;
     let alive = true;
 
     async function initMapData() {
@@ -817,7 +821,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
     return () => {
       alive = false;
     };
-  }, [applySnapshotSummary, refreshSecondaryStateInBackground]);
+  }, [applySnapshotSummary, connectionReady, refreshSecondaryStateInBackground]);
 
   // Bản đã áp dụng có thể đổi mà không đổi mapId hoặc thông tin định vị của robot.
   useEffect(() => {
@@ -1184,6 +1188,10 @@ export function PatientHubScreen({ route, navigation }: Props) {
 
   // Nút SOS hình tròn nổi (kéo thả tự do trên màn hình)
   const handleEmergencySos = useCallback(() => {
+    if (requestConnection) {
+      requestConnection();
+      return;
+    }
     const meta = snapshotMetaRef.current;
     const sosLocation = resolveSosLocationFromRuntime({
       robotPose,
@@ -1216,7 +1224,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
       xM: sosLocation.xM,
       yM: sosLocation.yM,
     });
-  }, [activeMap?.mapId, isPoseLive, navigation, robotPose]);
+  }, [activeMap?.mapId, isPoseLive, navigation, requestConnection, robotPose]);
 
   const handleAuthCompleteOrDismiss = useCallback(
     (
@@ -1588,6 +1596,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
               (selectedStepType?.trim().toUpperCase() ?? null) !== 'INTERACT'
             }
             onOpenMap={openMapFromFace}
+            onRequestConnection={requestConnection}
           />
         </View>
       ) : null}

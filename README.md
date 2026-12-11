@@ -49,6 +49,8 @@ EXPO_PUBLIC_DEVICE_TOKEN=
 
 > Để trống `EXPO_PUBLIC_DEVICE_TOKEN=` để `ApiClient` (`src/services/api/client.ts`) tự xin và tự làm mới Device JWT qua `POST /api/v1/pi/auth/token`.
 
+Bản web mở thẳng giao diện khuôn mặt. Để dùng dữ liệu trực tiếp, chọn **Kết nối robot** trên màn hình chính và nhập thông tin trong hộp thoại.
+
 ### Bước 3: Chạy Expo Go với `--clear`
 **Bắt buộc** tắt Metro (`Ctrl + C`) và chạy lại kèm `--clear` mỗi khi vừa tạo hoặc sửa `.env`:
 
@@ -72,7 +74,6 @@ npx expo start --go --tunnel --clear
 | :--- | :--- | :--- |
 | **Biểu cảm Khuôn mặt Robot & Voice UI** | `src/features/patient/PatientHubScreen.tsx`<br>`src/features/patient/components/RobotFaceView.tsx`<br>`src/features/patient/robotDisplayMode.ts`<br>`src/services/api/robotMapService.ts` (`loadActiveVoiceInteraction`) | `PatientHubScreen` poll Backend 4 giây/lần qua `GET /api/v1/voice/interactions?robotId=...&status=ACTIVE` và `/voice/commands` để đọc `lastUserText`, `lastAnswerText`, `lastIntentCode`. Hàm `resolveRobotFaceExpression()` tự đổi trạng thái `idle` / `listening` / `speaking` / `happy`. |
 | **Gửi câu hỏi / lệnh thoại lên BE** | `src/services/api/robotApiService.ts` (`sendVoiceCommand`) | Gọi `POST /api/v1/pi/voice/commands` bằng Device JWT (`PiEnvelope` `VOICE_COMMAND`). |
-| **Màn hình chat trợ lý cũ** | `src/features/assistant/AssistantScreen.tsx`<br>`src/services/robot/api.ts` | Có gửi `sendVoiceCommand`, nhưng phần trả lời chat vẫn gọi placeholder `/assistant/messages` đọc từ `src/config/env.ts` (khác với `src/services/api/config.ts`) và hiện chưa gắn nút mở từ `HomeScreen` (`PatientHubScreen`). **Khi gắn AI mới, hãy đi qua `robotApiService` / `robotMapService`.** |
 | **Lời thoại chỉ đường (`speechText`)** | `src/services/api/robotMapService.ts`<br>`src/features/patient/PatientHubScreen.tsx` | Đã parse `guidance.interaction.params.data.text` thành `speechText` và hiển thị badge chữ trên màn hình, **chưa phát TTS thành tiếng** trên tablet (mới cài `expo-audio` dùng cho âm thanh "ting" ở `src/utils/playSuccessTing.ts`, chưa cài `expo-speech`). |
 | **Camera LiveKit & AI Face Auth** | `src/components/RobotAuthCameraView.tsx`<br>`src/features/logistics/FaceVerificationScreen.tsx`<br>`src/components/QrStaffCameraOverlay.tsx`<br>`src/features/logistics/deliveryCameraMediaService.ts`<br>`src/features/logistics/liveKitCameraHtml.ts` | Stream camera robot qua `<WebView>` nhúng LiveKit SDK (`livekit-client.umd.min.js`) để chạy được ngay trên Expo Go; nhận kết quả/lý do AI từ Backend qua `POST /api/v1/pi/jobs/{jobId}/face-auth/verify` (`MATCH`, `NO_FACE`, `MULTIPLE_FACES`, `FACE_AI_UNAVAILABLE`, ...). |
 
@@ -107,11 +108,10 @@ npx expo start --go --tunnel --clear
 
 ## 3. TỔNG QUAN HỆ THỐNG & KIẾN TRÚC THƯ MỤC
 
-**MediAssist Rover (Robot Interface)** là giao diện cảm ứng trung tâm đặt trên thân robot phục vụ bệnh viện, gồm 4 nhóm nhiệm vụ chính:
+**MediAssist Rover (Robot Interface)** là giao diện cảm ứng trung tâm đặt trên thân robot phục vụ bệnh viện, gồm 3 nhóm nhiệm vụ chính:
 1. **Tiếp đón, Khuôn mặt Robot & Dẫn đường (`PatientHubScreen`):** Tự chuyển giữa `RobotFaceView` (giao tiếp giọng nói / chờ) và `BackendHospitalMap` (chỉ đường khi bước `MOVE`), tự quay về khuôn mặt khi đến đích (`ARRIVED`).
 2. **Cấp cứu Khẩn cấp (`SosCallScreen`):** Nút SOS nổi toàn cục (`DraggableSosButton`), gửi `POST /api/v1/pi/incidents/sos`, theo dõi trạng thái tiếp nhận và phiên media/cuộc gọi SOS qua SSE + polling (`sosCallController.ts`).
 3. **Xác thực Giao nhận QR & Khuôn mặt (`RobotAuthCameraView`, `QrStaffCameraOverlay`, `FaceVerificationScreen`):** Theo dõi cửa sổ `AUTHENTICATE`, stream camera từ Pi qua LiveKit WebView (`deliveryCameraMediaService.ts`, `liveKitCameraHtml.ts`), và gửi kiểm tra khuôn mặt / QR theo BE.
-4. **Trợ lý & Thông tin Y tế (`AssistantScreen`, `InformationScreen`):** Hỏi đáp văn bản (`POST /api/v1/pi/voice/commands`) và tra cứu danh mục phòng/bài viết bệnh viện (`/api/v1/public/*`).
 
 ```text
 FE_ROBOT_INTERFACE/
@@ -125,7 +125,7 @@ FE_ROBOT_INTERFACE/
 │   ├── delivery-bridge.mjs             # Node bridge đọc snapshot Delivery cho tablet
 │   └── delivery-bridge.check.mjs       # Test cho delivery bridge
 ├── src/
-│   ├── app/                            # AppNavigator, navigation types, RobotSession
+│   ├── app/                            # AppNavigator, navigation types
 │   ├── config/env.ts                   # Env cũ dùng cho src/services/robot/*
 │   ├── services/
 │   │   ├── api/                        # HTTP Client, Device JWT, Clock skew, robotApiService, robotMapService
@@ -137,12 +137,11 @@ FE_ROBOT_INTERFACE/
 │   │   ├── DraggableSosButton.tsx      # Nút SOS nổi kéo thả
 │   │   └── ...
 │   └── features/
+│       ├── home/                       # HomeScreen, hộp thoại kết nối robot trên web
 │       ├── patient/                    # PatientHubScreen, RobotFaceView, robotDisplayMode.ts
 │       ├── logistics/                  # FaceVerificationScreen, faceAuthController, useDeliveryLiveCamera, liveKitCameraHtml
 │       ├── emergency/                  # EmergencyScreen, SosCallScreen, sosCallController, sosPoseValidation
-│       ├── navigation/                 # robotPoseStream, poseInterpolation, navigationGuidance, DestinationsScreen
-│       ├── assistant/                  # AssistantScreen
-│       └── information/                # InformationScreen
+│       └── navigation/                 # robotPoseStream, poseInterpolation, navigationGuidance
 └── tests/                              # 13 file Vitest (169 unit tests)
 ```
 

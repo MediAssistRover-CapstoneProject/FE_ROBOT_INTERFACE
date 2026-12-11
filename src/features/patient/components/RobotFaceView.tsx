@@ -21,6 +21,7 @@ export interface RobotFaceViewProps {
   mqttConnected?: boolean;
   allowOpenMap?: boolean;
   onOpenMap: () => void;
+  onRequestConnection?: () => void;
 }
 
 const EASE_OUT_STRONG = Easing.bezier(0.23, 1, 0.32, 1);
@@ -58,6 +59,7 @@ export const RobotFaceView = React.memo(function RobotFaceView({
   mqttConnected = true,
   allowOpenMap = activeVoice === null,
   onOpenMap,
+  onRequestConnection,
 }: RobotFaceViewProps) {
   const [reduceMotion, setReduceMotion] = useState(false);
 
@@ -492,6 +494,7 @@ export const RobotFaceView = React.memo(function RobotFaceView({
 
   const showWave = expression === 'speaking' || expression === 'listening';
   const isThinking = expression === 'thinking';
+  const faceAction = onRequestConnection ?? (allowOpenMap ? onOpenMap : undefined);
 
   return (
     <View style={styles.root} testID="robot-face-view">
@@ -503,19 +506,21 @@ export const RobotFaceView = React.memo(function RobotFaceView({
             <AppText style={styles.statusText}>{statusMeta.label}</AppText>
           </View>
 
-          {allowOpenMap ? (
+          {faceAction ? (
             <Pressable
-              onPress={onOpenMap}
-              testID="robot-face-open-map-btn"
+              onPress={faceAction}
+              testID={onRequestConnection ? 'robot-face-connect-btn' : 'robot-face-open-map-btn'}
               accessibilityRole="button"
-              accessibilityLabel="Xem bản đồ bệnh viện"
+              accessibilityLabel={onRequestConnection ? 'Kết nối robot' : 'Xem bản đồ bệnh viện'}
               style={({ pressed }) => [
                 styles.mapButton,
                 pressed && styles.mapButtonPressed,
               ]}
             >
-              <Ionicons name="map-outline" size={18} color="#FFFFFF" />
-              <AppText style={styles.mapButtonText}>Xem bản đồ</AppText>
+              <Ionicons name={onRequestConnection ? 'link-outline' : 'map-outline'} size={18} color="#FFFFFF" />
+              <AppText style={styles.mapButtonText}>
+                {onRequestConnection ? 'Kết nối robot' : 'Xem bản đồ'}
+              </AppText>
             </Pressable>
           ) : null}
         </View>

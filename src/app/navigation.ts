@@ -6,10 +6,6 @@ export type RootStackParamList = {
         sosReturnAt?: number;
       }
     | undefined;
-  Destinations: { mode: 'directions' | 'escort' };
-  Navigation: { taskId: string };
-  Assistant: undefined;
-  Information: undefined;
   Emergency:
     | {
         mapId?: string;
