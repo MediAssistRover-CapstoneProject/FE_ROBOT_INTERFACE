@@ -687,6 +687,10 @@ function isMapActive(map: MapResponse): boolean {
   return !map.status || String(map.status).trim().toUpperCase() === 'ACTIVE';
 }
 
+function isExplicitActiveMap(map: MapResponse): boolean {
+  return Boolean(map.status && String(map.status).trim().toUpperCase() === 'ACTIVE');
+}
+
 export function selectBestHospitalMap(params: {
   maps: MapResponse[];
   endpoints: EndpointResponse[];
@@ -737,6 +741,15 @@ export function selectBestHospitalMap(params: {
 
   const byEndpointCountDesc = (a: MapResponse, b: MapResponse) =>
     (endpointCountByMap.get(b.mapId) || 0) - (endpointCountByMap.get(a.mapId) || 0);
+
+  const explicitActiveMaps = maps.filter(isExplicitActiveMap);
+  if (explicitActiveMaps.length > 0) {
+    return (
+      [...explicitActiveMaps].sort(byEndpointCountDesc)[0] ||
+      explicitActiveMaps[0] ||
+      DEFAULT_HOSPITAL_MAP
+    );
+  }
 
   if (activeMaps.length > 0) {
     return [...activeMaps].sort(byEndpointCountDesc)[0] || activeMaps[0] || DEFAULT_HOSPITAL_MAP;
@@ -938,6 +951,10 @@ class RobotMapService {
         signal,
       },
     );
+    if (response.status === 401) {
+      await this.invalidateViewerTokenIfUnauthorized();
+      return undefined;
+    }
     if (response.status === 404 || response.status === 409) return null;
     if (!response.ok) return undefined;
 
@@ -952,6 +969,89 @@ class RobotMapService {
     const token = await this.getViewerToken();
     if (!token || signal.aborted) return undefined;
     return this.fetchPublishedMapPresentation(mapId, token, signal);
+  }
+
+  private async fetchAllPagedItems<T>(
+    resourcePath: string,
+    headers: Record<string, string>,
+    options?: {
+      pageSize?: number;
+      maxPages?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<{ items: T[]; ok: boolean; status: number }> {
+    const pageSize = options?.pageSize ?? 100;
+    const maxPages = options?.maxPages ?? 10;
+    const items: T[] = [];
+
+    const firstRes = await fetch(
+      `${REMOTE_API_BASE}/${resourcePath}?page=0&size=${pageSize}`,
+      { headers, cache: 'no-store', signal: options?.signal },
+    ).catch(() => null);
+
+    if (!firstRes) {
+      return { items, ok: false, status: 0 };
+    }
+    if (firstRes.status === 401) {
+      await this.invalidateViewerTokenIfUnauthorized();
+      return { items, ok: false, status: 401 };
+    }
+    if (!firstRes.ok) {
+      return { items, ok: false, status: firstRes.status };
+    }
+
+    const firstData = await firstRes.json().catch(() => null);
+    if (Array.isArray(firstData?.content)) {
+      items.push(...firstData.content);
+    }
+
+    const totalPages =
+      typeof firstData?.totalPages === 'number' && Number.isFinite(firstData.totalPages)
+        ? Math.min(Math.floor(firstData.totalPages), maxPages)
+        : 1;
+
+    if (totalPages > 1 && firstData?.last !== true && !options?.signal?.aborted) {
+      const pagePromises = [];
+      for (let page = 1; page < totalPages; page += 1) {
+        pagePromises.push(
+          fetch(`${REMOTE_API_BASE}/${resourcePath}?page=${page}&size=${pageSize}`, {
+            headers,
+            cache: 'no-store',
+            signal: options?.signal,
+          }).catch(() => null),
+        );
+      }
+      const pageResponses = await Promise.all(pagePromises);
+      for (const pageRes of pageResponses) {
+        if (!pageRes?.ok) continue;
+        const pageData = await pageRes.json().catch(() => null);
+        if (Array.isArray(pageData?.content)) {
+          items.push(...pageData.content);
+        }
+      }
+    }
+
+    return { items, ok: true, status: firstRes.status };
+  }
+
+  public async loadServerActiveMapId(signal?: AbortSignal): Promise<string | null> {
+    const token = await this.getViewerToken();
+    if (!token || signal?.aborted) return null;
+    const { items: maps, ok } = await this.fetchAllPagedItems<MapResponse>(
+      'maps',
+      { Authorization: `Bearer ${token}` },
+      { pageSize: 100, signal },
+    );
+    if (!ok || maps.length === 0) return null;
+    const explicitActive = maps.filter(isExplicitActiveMap);
+    if (explicitActive.length === 0) return null;
+    if (explicitActive.length === 1) return explicitActive[0]?.mapId ?? null;
+    const sorted = [...explicitActive].sort((a, b) => {
+      const tsA = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+      const tsB = Date.parse(b.updatedAt || b.createdAt || '') || 0;
+      return tsB - tsA;
+    });
+    return sorted[0]?.mapId ?? null;
   }
 
   /** Tải toàn bộ cấu hình Map, Zones, Endpoints từ Backend. */
@@ -980,38 +1080,30 @@ class RobotMapService {
 
     try {
       const [mapsRes, epRes, zonesRes, snapRes] = await Promise.all([
-        fetch(`${REMOTE_API_BASE}/maps?page=0&size=50`, { headers }).catch(() => null),
-        fetch(`${REMOTE_API_BASE}/endpoints?page=0&size=100`, { headers }).catch(() => null),
-        fetch(`${REMOTE_API_BASE}/zones?page=0&size=100`, { headers }).catch(() => null),
-        fetch(`${REMOTE_API_BASE}/robots/${cachedActiveRobotId}/snapshot`, { headers }).catch(
-          () => null
-        ),
+        this.fetchAllPagedItems<MapResponse>('maps', headers, { pageSize: 100 }),
+        this.fetchAllPagedItems<any>('endpoints', headers, { pageSize: 100 }),
+        this.fetchAllPagedItems<ZoneDto>('zones', headers, { pageSize: 100 }),
+        fetch(`${REMOTE_API_BASE}/robots/${cachedActiveRobotId}/snapshot`, {
+          headers,
+          cache: 'no-store',
+        }).catch(() => null),
       ]);
 
-      if (mapsRes?.ok) {
-        const mapsData = await mapsRes.json();
-        if (Array.isArray(mapsData?.content)) {
-          mapsList = mapsData.content;
-        }
+      if (mapsRes.ok) {
+        mapsList = mapsRes.items;
       }
 
-      if (epRes?.ok) {
-        const epData = await epRes.json();
-        if (Array.isArray(epData?.content)) {
-          allEndpoints = epData.content.filter(
-            (e: any) =>
-              e.active !== false &&
-              Number.isFinite(Number(e.xM)) &&
-              Number.isFinite(Number(e.yM))
-          );
-        }
+      if (epRes.ok) {
+        allEndpoints = epRes.items.filter(
+          (e: any) =>
+            e.active !== false &&
+            Number.isFinite(Number(e.xM)) &&
+            Number.isFinite(Number(e.yM))
+        );
       }
 
-      if (zonesRes?.ok) {
-        const zonesData = await zonesRes.json();
-        if (Array.isArray(zonesData?.content)) {
-          allZones = zonesData.content;
-        }
+      if (zonesRes.ok) {
+        allZones = zonesRes.items;
       }
 
       if (snapRes?.ok) {
@@ -1064,6 +1156,7 @@ class RobotMapService {
     try {
       const metaRes = await fetch(`${REMOTE_API_BASE}/maps/${activeMap.mapId}/image-metadata`, {
         headers,
+        cache: 'no-store',
       });
       if (metaRes.ok) {
         const metaData = await metaRes.json();

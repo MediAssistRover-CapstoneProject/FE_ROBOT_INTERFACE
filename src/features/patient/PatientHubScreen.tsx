@@ -283,6 +283,19 @@ export function PatientHubScreen({ route, navigation }: Props) {
     }
   }, []);
 
+  const applyMapPackageToState = useCallback(
+    (pkg: Awaited<ReturnType<typeof robotMapService.loadMapPackage>>) => {
+      activeMapIdRef.current = pkg.activeMap.mapId;
+      setActiveMap(pkg.activeMap);
+      setMapMetadata(pkg.metadata);
+      setZones(pkg.zones);
+      setEndpoints(pkg.endpoints);
+      setPresentationDoc(pkg.presentation ?? null);
+      setAuthToken(pkg.token);
+    },
+    [],
+  );
+
   const applySnapshotSummaryRef = useRef<
     ((snap: RobotSnapshotSummary, targetMapId: string, allowMapReload?: boolean) => void) | null
   >(null);
@@ -342,13 +355,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
               if (!mountedRef.current || pkg.activeMap.mapId.toLowerCase() !== desiredMapId.toLowerCase()) {
                 return;
               }
-              activeMapIdRef.current = pkg.activeMap.mapId;
-              setActiveMap(pkg.activeMap);
-              setMapMetadata(pkg.metadata);
-              setZones(pkg.zones);
-              setEndpoints(pkg.endpoints);
-              setPresentationDoc(pkg.presentation ?? null);
-              setAuthToken(pkg.token);
+              applyMapPackageToState(pkg);
               if (pkg.initialSnapshot) {
                 applySnapshotSummaryRef.current?.(
                   pkg.initialSnapshot,
@@ -783,13 +790,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
       try {
         const pkg = await robotMapService.loadMapPackage();
         if (!alive) return;
-        setActiveMap(pkg.activeMap);
-        activeMapIdRef.current = pkg.activeMap.mapId;
-        setMapMetadata(pkg.metadata);
-        setZones(pkg.zones);
-        setEndpoints(pkg.endpoints);
-        setPresentationDoc(pkg.presentation ?? null);
-        setAuthToken(pkg.token);
+        applyMapPackageToState(pkg);
         seedSnapshotRef.current = pkg.initialSnapshot ?? null;
 
         if (pkg.initialSnapshot) {
@@ -816,9 +817,9 @@ export function PatientHubScreen({ route, navigation }: Props) {
     return () => {
       alive = false;
     };
-  }, [applySnapshotSummary, connectionReady, refreshSecondaryStateInBackground]);
+  }, [applyMapPackageToState, applySnapshotSummary, connectionReady, refreshSecondaryStateInBackground]);
 
-  // Bản đã áp dụng có thể đổi mà không đổi mapId hoặc thông tin định vị của robot.
+  // Đồng bộ map đang ACTIVE và bản đồ đã áp dụng mới nhất từ Admin (kể cả khi mapId đổi hoặc giữ nguyên).
   useEffect(() => {
     const mapId = activeMap.mapId;
     if (!isMapLoaded || !isFocused || !isAppActive || !authToken || !mapId) return;
@@ -832,6 +833,47 @@ export function PatientHubScreen({ route, navigation }: Props) {
       controller = request;
       const timeout = setTimeout(() => request.abort(), MAP_PRESENTATION_TIMEOUT_MS);
       try {
+        const meta = snapshotMetaRef.current;
+        const robotPinnedMapId =
+          (meta.sessionState &&
+          ['WAITING_FOR_PI', 'LOCALIZING', 'READY'].includes(meta.sessionState)
+            ? meta.sessionMapId
+            : null) ||
+          meta.robotCurrentMapId ||
+          null;
+
+        if (!robotPinnedMapId) {
+          const serverActiveMapId = await robotMapService.loadServerActiveMapId(request.signal);
+          if (
+            serverActiveMapId &&
+            serverActiveMapId.toLowerCase() !== activeMapIdRef.current.toLowerCase() &&
+            !mapReloadInFlightRef.current &&
+            !request.signal.aborted
+          ) {
+            mapReloadInFlightRef.current = true;
+            try {
+              const pkg = await robotMapService.loadMapPackage(serverActiveMapId);
+              if (
+                mountedRef.current &&
+                !stopped &&
+                pkg.activeMap.mapId.toLowerCase() === serverActiveMapId.toLowerCase()
+              ) {
+                applyMapPackageToState(pkg);
+                if (pkg.initialSnapshot) {
+                  applySnapshotSummaryRef.current?.(
+                    pkg.initialSnapshot,
+                    pkg.activeMap.mapId,
+                    false,
+                  );
+                }
+                return;
+              }
+            } finally {
+              mapReloadInFlightRef.current = false;
+            }
+          }
+        }
+
         const presentation = await robotMapService.loadPublishedMapPresentation(mapId, request.signal);
         if (!request.signal.aborted && activeMapIdRef.current === mapId && presentation !== undefined) {
           setPresentationDoc(previous =>
@@ -852,7 +894,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
       clearTimeout(timer);
       controller?.abort();
     };
-  }, [activeMap.mapId, authToken, isAppActive, isFocused, isMapLoaded]);
+  }, [activeMap.mapId, applyMapPackageToState, authToken, isAppActive, isFocused, isMapLoaded]);
 
   // Luồng SSE thời gian thực duy nhất GET /api/v1/robots/{id}/stream + fallback poll có kiểm soát
   useEffect(() => {

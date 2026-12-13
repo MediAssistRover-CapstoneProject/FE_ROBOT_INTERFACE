@@ -1559,3 +1559,108 @@ describe('robotMapService polling & viewer auth optimization', () => {
     }
   });
 });
+
+describe('paginated ACTIVE map & admin presentation sync', () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    robotMapService.resetViewerCache();
+    resetServerClock();
+    vi.restoreAllMocks();
+  });
+
+  it('paginates GET /maps past page 0 to pick the ACTIVE map and load its /presentation/published', async () => {
+    vi.spyOn(robotMapService, 'getViewerToken').mockResolvedValue('viewer-token');
+    const page0MapId = 'map-inactive-page-0';
+    const activePage1MapId = 'map-active-page-1';
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === `${REMOTE_API_BASE}/maps?page=0&size=100`) {
+        return jsonResponse({
+          content: [{ mapId: page0MapId, mapName: 'Old Inactive Map', status: 'INACTIVE' }],
+          totalPages: 2,
+          last: false,
+        });
+      }
+      if (url === `${REMOTE_API_BASE}/maps?page=1&size=100`) {
+        return jsonResponse({
+          content: [{ mapId: activePage1MapId, mapName: 'Real Robot Active Map', status: 'ACTIVE' }],
+          totalPages: 2,
+          last: true,
+        });
+      }
+      if (url.startsWith(`${REMOTE_API_BASE}/endpoints?`)) {
+        return jsonResponse({
+          content: [
+            { endpointId: 'ep-old', mapId: page0MapId, endpointCode: 'OLD', xM: 1, yM: 1, active: true },
+            { endpointId: 'ep-new', mapId: activePage1MapId, endpointCode: 'NEW', xM: 2, yM: 3, active: true },
+          ],
+        });
+      }
+      if (url.startsWith(`${REMOTE_API_BASE}/zones?`)) {
+        return jsonResponse({ content: [] });
+      }
+      if (url.endsWith('/snapshot')) {
+        return jsonResponse({
+          robot: { status: 'IDLE', currentMapId: null, batteryRaw: 7349 },
+          navigationSession: { mapId: page0MapId, state: 'CLOSED' },
+        });
+      }
+      if (url === `${REMOTE_API_BASE}/maps/${activePage1MapId}/image-metadata`) {
+        return jsonResponse({ width_px: 200, height_px: 180 });
+      }
+      if (url === `${REMOTE_API_BASE}/maps/${activePage1MapId}/presentation/published`) {
+        return jsonResponse({
+          revision: 12,
+          source: { mapId: activePage1MapId, widthPx: 200, heightPx: 180 },
+          document: {
+            features: [{ id: 'room-admin-1', type: 'ROOM', label: 'Phòng Admin đã sửa', points: [{ x: 0.5, y: 0.5 }] }],
+          },
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+    global.fetch = fetchMock;
+
+    const pkg = await robotMapService.loadMapPackage();
+    const urls = fetchMock.mock.calls.map(([u]) => (typeof u === 'string' ? u : u.toString()));
+
+    expect(pkg.activeMap.mapId).toBe(activePage1MapId);
+    expect(pkg.presentation?.features[0]?.label).toBe('Phòng Admin đã sửa');
+    expect(pkg.endpoints.map((e) => e.endpointCode)).toEqual(['NEW']);
+    expect(urls).toContain(`${REMOTE_API_BASE}/maps?page=1&size=100`);
+    expect(urls).toContain(`${REMOTE_API_BASE}/maps/${activePage1MapId}/presentation/published`);
+    expect(urls).not.toContain(`${REMOTE_API_BASE}/maps/${activePage1MapId}/presentation`);
+  });
+
+  it('loadServerActiveMapId resolves ACTIVE map across pages with cache no-store', async () => {
+    vi.spyOn(robotMapService, 'getViewerToken').mockResolvedValue('viewer-token');
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === `${REMOTE_API_BASE}/maps?page=0&size=100`) {
+        return jsonResponse({
+          content: [{ mapId: 'map-0', mapName: 'Draft', status: 'INACTIVE' }],
+          totalPages: 2,
+          last: false,
+        });
+      }
+      if (url === `${REMOTE_API_BASE}/maps?page=1&size=100`) {
+        return jsonResponse({
+          content: [{ mapId: 'map-active-latest', mapName: 'Live Active', status: 'ACTIVE' }],
+          totalPages: 2,
+          last: true,
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+    global.fetch = fetchMock;
+
+    const activeId = await robotMapService.loadServerActiveMapId();
+    expect(activeId).toBe('map-active-latest');
+    for (const [, init] of fetchMock.mock.calls) {
+      expect((init as RequestInit)?.cache).toBe('no-store');
+    }
+  });
+});

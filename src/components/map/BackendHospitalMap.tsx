@@ -74,6 +74,8 @@ export interface MapResponse {
   versionNo?: number;
   mapName: string;
   status?: string;
+  createdAt?: string;
+  updatedAt?: string;
   widthM?: number;
   heightM?: number;
   resolutionMPerPixel?: number;
