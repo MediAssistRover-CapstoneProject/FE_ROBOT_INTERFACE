@@ -312,6 +312,8 @@ export class RobotPoseOrderingGuard {
       heartbeatFresh: true,
       status: 'BUSY',
       batteryRaw: 7850,
+      batteryPercent: null,
+      batteryUnit: null,
       mqttConnected: true,
       navigationPlan: null,
       backendGuidance: null,
@@ -500,10 +502,21 @@ export class RobotPoseOrderingGuard {
           ? prevState.summary.backendGuidance ?? null
           : null;
 
+    const preservedBatteryPercent =
+      summary.batteryPercent !== undefined && summary.batteryPercent !== null
+        ? summary.batteryPercent
+        : prevState?.summary.batteryPercent ?? null;
+    const preservedBatteryUnit =
+      summary.batteryUnit !== undefined && summary.batteryUnit !== null
+        ? summary.batteryUnit
+        : prevState?.summary.batteryUnit ?? null;
+
     const mergedSummary: RobotSnapshotSummary = {
       ...summary,
       pose: chosenPose,
       isPoseLive: chosenIsPoseLive,
+      batteryPercent: preservedBatteryPercent,
+      batteryUnit: preservedBatteryUnit,
       backendGuidance: preservedGuidance,
     };
 

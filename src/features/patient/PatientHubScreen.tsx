@@ -55,6 +55,7 @@ import {
 } from '../navigation/robotPoseStream';
 import {
   robotMapService,
+  resolveRobotBatteryPercent,
   ActiveVoiceInteractionSummary,
   DEFAULT_HOSPITAL_MAP,
   DEFAULT_MAP_METADATA,
@@ -114,6 +115,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
   const [robotPose, setRobotPose] = useState<MapRobotPose | null>(null);
   const [isPoseLive, setIsPoseLive] = useState<boolean>(false);
   const [poseEpoch, setPoseEpoch] = useState<number>(0);
+  const [robotBatteryPercent, setRobotBatteryPercent] = useState<number | null>(null);
   const snapshotMetaRef = useRef<{
     robotId: string | null;
     robotCurrentMapId: string | null;
@@ -401,6 +403,10 @@ export function PatientHubScreen({ route, navigation }: Props) {
       setSelectedStepCode(snap.selectedStepCode ?? null);
       setRobotStatus(nextRobotStatus);
       setMqttConnected(Boolean(snap.mqttConnected));
+      const nextBatteryPercent = resolveRobotBatteryPercent(snap);
+      if (nextBatteryPercent !== null) {
+        setRobotBatteryPercent(nextBatteryPercent);
+      }
 
       const clearNavigationDisplayState = () => {
         guidanceReqSeqRef.current += 1;
@@ -1278,6 +1284,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
             presentation={presentationDoc}
             token={authToken}
             selectedEndpointId={hasActiveRoute ? planEndpointId : null}
+            robotBatteryPercent={robotBatteryPercent}
             robotPose={robotPose}
             isPoseLive={isPoseLive}
             poseEpoch={poseEpoch}
@@ -1511,6 +1518,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
             expression={faceExpression}
             activeVoice={activeVoice}
             mqttConnected={mqttConnected}
+            batteryPercent={robotBatteryPercent}
             allowOpenMap={
               activeVoice === null &&
               (selectedStepType?.trim().toUpperCase() ?? null) !== 'INTERACT'

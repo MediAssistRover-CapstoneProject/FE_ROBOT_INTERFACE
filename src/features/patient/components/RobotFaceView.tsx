@@ -10,6 +10,7 @@ import {
 import Ionicons from '@expo/vector-icons/Ionicons';
 import Svg, { Circle, Path, Rect } from 'react-native-svg';
 import { AudioWaveform } from '../../../components/AudioWaveform';
+import { RobotBatteryBadge } from '../../../components/RobotBatteryBadge';
 import { AppText } from '../../../components/ui';
 import type { ActiveVoiceInteractionSummary } from '../../../services/api/robotMapService';
 import { colors, radii, spacing } from '../../../theme';
@@ -19,6 +20,7 @@ export interface RobotFaceViewProps {
   expression: RobotFaceExpression;
   activeVoice: ActiveVoiceInteractionSummary | null;
   mqttConnected?: boolean;
+  batteryPercent?: number | null;
   allowOpenMap?: boolean;
   onOpenMap: () => void;
   onRequestConnection?: () => void;
@@ -57,6 +59,7 @@ export const RobotFaceView = React.memo(function RobotFaceView({
   expression,
   activeVoice,
   mqttConnected = true,
+  batteryPercent = null,
   allowOpenMap = activeVoice === null,
   onOpenMap,
   onRequestConnection,
@@ -501,9 +504,16 @@ export const RobotFaceView = React.memo(function RobotFaceView({
       <View style={styles.visor}>
         {/* Thanh trạng thái trên cùng & nút chuyển nhanh sang bản đồ khi nhàn rỗi */}
         <View style={styles.topBar}>
-          <View style={styles.statusPill} testID="robot-face-status-pill">
-            <View style={[styles.statusDot, { backgroundColor: statusMeta.dotColor }]} />
-            <AppText style={styles.statusText}>{statusMeta.label}</AppText>
+          <View style={styles.topLeftGroup}>
+            <RobotBatteryBadge
+              percent={batteryPercent}
+              theme="dark"
+              testID="robot-face-battery-badge"
+            />
+            <View style={styles.statusPill} testID="robot-face-status-pill">
+              <View style={[styles.statusDot, { backgroundColor: statusMeta.dotColor }]} />
+              <AppText style={styles.statusText}>{statusMeta.label}</AppText>
+            </View>
           </View>
 
           {faceAction ? (
@@ -760,6 +770,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: spacing.md,
+  },
+  topLeftGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    flexShrink: 1,
   },
   statusPill: {
     flexDirection: 'row',

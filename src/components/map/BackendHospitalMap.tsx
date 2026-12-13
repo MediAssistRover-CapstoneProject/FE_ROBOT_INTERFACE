@@ -23,6 +23,7 @@ import Svg, {
 } from 'react-native-svg';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { API_BASE_URL } from '../../services/api/config';
+import { RobotBatteryBadge } from '../RobotBatteryBadge';
 import { NavigationGuidanceBanner } from './NavigationGuidanceBanner';
 import {
   computeMapScaleBar,
@@ -232,6 +233,7 @@ export interface BackendHospitalMapProps {
   interactive?: boolean;
   skipImageFetch?: boolean;
   showMapChrome?: boolean;
+  robotBatteryPercent?: number | null;
 }
 
 interface MapPoint {
@@ -300,6 +302,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
   interactive = true,
   skipImageFetch = false,
   showMapChrome = true,
+  robotBatteryPercent,
 }) => {
   const [isLoadingImage, setIsLoadingImage] = useState(true);
   const [imageFailed, setImageFailed] = useState(false);
@@ -885,6 +888,17 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
           ]}
         >
           <View style={styles.mapTopLeft}>
+            {robotBatteryPercent !== undefined ? (
+              <>
+                <RobotBatteryBadge
+                  percent={robotBatteryPercent}
+                  theme={isDark ? 'dark' : 'light'}
+                  compact
+                  testID="map-robot-battery-badge"
+                />
+                <View style={styles.hudDivider} />
+              </>
+            ) : null}
             <Ionicons name="map-outline" size={14} color={isDark ? '#38BDF8' : '#0284C7'} />
             <Text style={[styles.hudFloorName, { color: hudTextColor }]} numberOfLines={1}>
               {map.mapName || 'Bản đồ tầng'}

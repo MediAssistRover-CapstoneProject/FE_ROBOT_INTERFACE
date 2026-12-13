@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('expo-constants', () => ({
@@ -13,11 +15,13 @@ import { createPiEnvelope } from '../src/services/api/envelope';
 import { parseSseMediaEventsChunk, robotApiService } from '../src/services/api/robotApiService';
 import { getServerClockOffsetMs, resetServerClock } from '../src/services/api/serverClock';
 import {
+  buildSnapshotSummary,
   getAdaptivePollDelayMs,
   POLL_INTERVAL_ACTIVE_MS,
   POLL_INTERVAL_IDLE_MS,
   POLL_INTERVAL_OFFLINE_MS,
   REMOTE_API_BASE,
+  resolveRobotBatteryPercent,
   robotMapService,
 } from '../src/services/api/robotMapService';
 
@@ -1560,7 +1564,7 @@ describe('robotMapService polling & viewer auth optimization', () => {
   });
 });
 
-describe('paginated ACTIVE map & admin presentation sync', () => {
+describe('robot battery normalization, paginated ACTIVE map lookup, and UI contract', () => {
   const originalFetch = global.fetch;
 
   afterEach(() => {
@@ -1568,6 +1572,60 @@ describe('paginated ACTIVE map & admin presentation sync', () => {
     robotMapService.resetViewerCache();
     resetServerClock();
     vi.restoreAllMocks();
+  });
+
+  it('parses batteryPercent cleanly and resolves percentage safely across units and offline state', () => {
+    const liveSummary = buildSnapshotSummary(
+      {
+        robot: {
+          robotId: 'robot-1',
+          status: 'BUSY',
+          batteryRaw: 7349,
+          batteryPercent: 41,
+          batteryUnit: 'MILLIVOLT',
+        },
+        mqttConnected: true,
+      },
+      null,
+    );
+
+    expect(liveSummary.batteryRaw).toBe(7349);
+    expect(liveSummary.batteryPercent).toBe(41);
+    expect(liveSummary.batteryUnit).toBe('MILLIVOLT');
+    expect(resolveRobotBatteryPercent(liveSummary)).toBe(41);
+
+    expect(
+      resolveRobotBatteryPercent({
+        batteryRaw: 85,
+        batteryPercent: null,
+        batteryUnit: 'UNKNOWN',
+        snapshotReachable: true,
+      }),
+    ).toBe(85);
+    expect(
+      resolveRobotBatteryPercent({
+        batteryRaw: 7850,
+        batteryPercent: null,
+        batteryUnit: 'MILLIVOLT',
+        snapshotReachable: true,
+      }),
+    ).toBeNull();
+    expect(
+      resolveRobotBatteryPercent({
+        batteryRaw: 7349,
+        batteryPercent: 108,
+        batteryUnit: 'MILLIVOLT',
+        snapshotReachable: true,
+      }),
+    ).toBe(100);
+    expect(
+      resolveRobotBatteryPercent({
+        batteryRaw: 7349,
+        batteryPercent: 41,
+        batteryUnit: 'MILLIVOLT',
+        snapshotReachable: false,
+      }),
+    ).toBeNull();
   });
 
   it('paginates GET /maps past page 0 to pick the ACTIVE map and load its /presentation/published', async () => {
@@ -1604,7 +1662,7 @@ describe('paginated ACTIVE map & admin presentation sync', () => {
       }
       if (url.endsWith('/snapshot')) {
         return jsonResponse({
-          robot: { status: 'IDLE', currentMapId: null, batteryRaw: 7349 },
+          robot: { status: 'IDLE', currentMapId: null, batteryRaw: 7349, batteryPercent: 41, batteryUnit: 'MILLIVOLT' },
           navigationSession: { mapId: page0MapId, state: 'CLOSED' },
         });
       }
@@ -1630,6 +1688,7 @@ describe('paginated ACTIVE map & admin presentation sync', () => {
     expect(pkg.activeMap.mapId).toBe(activePage1MapId);
     expect(pkg.presentation?.features[0]?.label).toBe('Phòng Admin đã sửa');
     expect(pkg.endpoints.map((e) => e.endpointCode)).toEqual(['NEW']);
+    expect(pkg.initialSnapshot?.batteryPercent).toBe(41);
     expect(urls).toContain(`${REMOTE_API_BASE}/maps?page=1&size=100`);
     expect(urls).toContain(`${REMOTE_API_BASE}/maps/${activePage1MapId}/presentation/published`);
     expect(urls).not.toContain(`${REMOTE_API_BASE}/maps/${activePage1MapId}/presentation`);
@@ -1662,5 +1721,16 @@ describe('paginated ACTIVE map & admin presentation sync', () => {
     for (const [, init] of fetchMock.mock.calls) {
       expect((init as RequestInit)?.cache).toBe('no-store');
     }
+  });
+
+  it('PatientHubScreen omits the room directory panel and passes batteryPercent to Face and Map views', () => {
+    const src = fs.readFileSync(
+      path.resolve(__dirname, '../src/features/patient/PatientHubScreen.tsx'),
+      'utf8',
+    );
+    expect(src).not.toContain('KHU VỰC TRÊN BẢN ĐỒ');
+    expect(src).not.toContain('floorDirectoryRooms');
+    expect(src).toContain('robotBatteryPercent={robotBatteryPercent}');
+    expect(src).toContain('batteryPercent={robotBatteryPercent}');
   });
 });

@@ -354,6 +354,8 @@ export interface RobotSnapshotSummary {
   heartbeatFresh?: boolean;
   status: string;
   batteryRaw: number;
+  batteryPercent?: number | null;
+  batteryUnit?: string | null;
   mqttConnected: boolean;
   navigationPlan: MapPlanPoint[] | null;
   planEndpointId?: string | null;
@@ -592,6 +594,46 @@ export function buildNavigationGuidanceFromRaw(
   };
 }
 
+function parseOptionalFiniteNumber(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+export function resolveRobotBatteryPercent(
+  summary?: Pick<
+    RobotSnapshotSummary,
+    'batteryPercent' | 'batteryRaw' | 'batteryUnit' | 'snapshotReachable'
+  > | null,
+): number | null {
+  if (!summary || summary.snapshotReachable === false) {
+    return null;
+  }
+  const directPercent = parseOptionalFiniteNumber(summary.batteryPercent);
+  if (directPercent !== null) {
+    return Math.max(0, Math.min(100, Math.round(directPercent)));
+  }
+  const unit =
+    typeof summary.batteryUnit === 'string'
+      ? summary.batteryUnit.trim().toUpperCase()
+      : '';
+  if (unit === 'MILLIVOLT' || unit === 'MV' || unit === 'RAW_ADC') {
+    return null;
+  }
+  const rawVal = parseOptionalFiniteNumber(summary.batteryRaw);
+  if (rawVal !== null && rawVal >= 0 && rawVal <= 100) {
+    return Math.round(rawVal);
+  }
+  return null;
+}
+
 export function buildSnapshotSummary(snapshot: any, guidData: any): RobotSnapshotSummary {
   const rawSnap =
     snapshot &&
@@ -649,6 +691,17 @@ export function buildSnapshotSummary(snapshot: any, guidData: any): RobotSnapsho
     selectedJobStepId: rawSnap?.selectedJobStepId ?? null,
   });
 
+  const parsedBatteryPercent = parseOptionalFiniteNumber(rawSnap?.robot?.batteryPercent);
+  const batteryPercent =
+    parsedBatteryPercent !== null
+      ? Math.max(0, Math.min(100, Math.round(parsedBatteryPercent)))
+      : null;
+  const batteryUnit =
+    typeof rawSnap?.robot?.batteryUnit === 'string' && rawSnap.robot.batteryUnit.trim()
+      ? rawSnap.robot.batteryUnit.trim().toUpperCase()
+      : null;
+  const parsedBatteryRaw = parseOptionalFiniteNumber(rawSnap?.robot?.batteryRaw);
+
   return {
     robotId: rawSnap?.robot?.robotId || null,
     robotName: rawSnap?.robot?.robotName || rawSnap?.robot?.robotCode || null,
@@ -661,7 +714,9 @@ export function buildSnapshotSummary(snapshot: any, guidData: any): RobotSnapsho
     ),
     heartbeatFresh: Boolean(rawSnap?.heartbeatFresh),
     status: rawSnap?.robot?.status || 'IDLE',
-    batteryRaw: rawSnap?.robot?.batteryRaw || 7850,
+    batteryRaw: parsedBatteryRaw ?? 7850,
+    batteryPercent,
+    batteryUnit,
     mqttConnected: Boolean(rawSnap?.mqttConnected),
     navigationPlan:
       navigationPlan && navigationPlan.length >= 2 ? navigationPlan : null,
@@ -1330,6 +1385,8 @@ class RobotMapService {
       isPoseLive: false,
       status: 'IDLE',
       batteryRaw: 7850,
+      batteryPercent: null,
+      batteryUnit: null,
       mqttConnected: false,
       navigationPlan: null,
       backendGuidance: null,
@@ -1394,6 +1451,8 @@ class RobotMapService {
       isPoseLive: false,
       status: 'IDLE',
       batteryRaw: 7850,
+      batteryPercent: null,
+      batteryUnit: null,
       mqttConnected: false,
       navigationPlan: null,
       backendGuidance: null,
