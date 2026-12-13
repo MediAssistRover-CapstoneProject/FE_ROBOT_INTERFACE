@@ -1732,5 +1732,12 @@ describe('robot battery normalization, paginated ACTIVE map lookup, and UI contr
     expect(src).not.toContain('floorDirectoryRooms');
     expect(src).toContain('robotBatteryPercent={robotBatteryPercent}');
     expect(src).toContain('batteryPercent={robotBatteryPercent}');
+
+    const mapSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/components/map/BackendHospitalMap.tsx'),
+      'utf8',
+    );
+    expect(mapSrc).not.toContain('legendBar');
+    expect(mapSrc).not.toContain('Đường chỉ đường');
   });
 });

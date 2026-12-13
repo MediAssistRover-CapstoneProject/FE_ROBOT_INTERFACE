@@ -1925,46 +1925,6 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
           )}
         </View>
       </View>
-
-      {/* Thanh chú thích chuẩn bản đồ chỉ đường y tế */}
-      <View
-        style={[
-          styles.legendBar,
-          {
-            backgroundColor: isDark ? '#0B1220' : '#FFFFFF',
-            borderTopColor: isDark ? '#1E293B' : '#E2E8F0',
-          },
-        ]}
-      >
-        <View style={styles.legendRow}>
-          <View style={styles.legendLeftGroup}>
-            <View style={styles.legendItem}>
-              <View style={[styles.legendDot, { backgroundColor: '#06B6D4' }]} />
-              <Text style={[styles.legendLabel, { color: hudSubTextColor }]}>Robot AMR</Text>
-            </View>
-            <View style={styles.legendItem}>
-              <View style={[styles.legendDot, { backgroundColor: '#DC2626' }]} />
-              <Text style={[styles.legendLabel, { color: hudSubTextColor }]}>Điểm đến</Text>
-            </View>
-            <View style={styles.legendItem}>
-              <View style={[styles.legendDot, { backgroundColor: isDark ? '#38BDF8' : '#2563EB' }]} />
-              <Text style={[styles.legendLabel, { color: hudSubTextColor }]}>Đường chỉ đường</Text>
-            </View>
-            {visibleZones.length > 0 && (
-              <View style={styles.legendItem}>
-                <View style={[styles.legendDot, { backgroundColor: '#EF4444' }]} />
-                <Text style={[styles.legendLabel, { color: hudSubTextColor }]}>Vùng hạn chế</Text>
-              </View>
-            )}
-          </View>
-
-          {markerRobotPose && (
-            <Text style={[styles.legendCoordsText, { color: hudSubTextColor }]}>
-              X {markerRobotPose.xM.toFixed(2)}m · Y {markerRobotPose.yM.toFixed(2)}m
-            </Text>
-          )}
-        </View>
-      </View>
     </View>
   );
 };
@@ -2129,46 +2089,6 @@ const styles = StyleSheet.create({
     fontSize: 9.5,
     fontWeight: '700',
     textAlign: 'center',
-  },
-  legendBar: {
-    backgroundColor: '#FFFFFF',
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderTopWidth: 1,
-    borderTopColor: '#E2E8F0',
-  },
-  legendRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  legendLeftGroup: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    gap: 12,
-  },
-  legendItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-  },
-  legendDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-  },
-  legendLabel: {
-    color: '#475569',
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  legendCoordsText: {
-    fontSize: 10.5,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
   },
   mapTopBar: {
     flexDirection: 'row',
