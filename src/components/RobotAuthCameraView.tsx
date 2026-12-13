@@ -15,10 +15,15 @@ import { AppText } from './ui';
 import { colors, radii, spacing } from '../theme';
 import { getServerNowMs } from '../services/api/serverClock';
 import {
+  AUTH_REJECTION_FLASH_MS,
+  buildRejectionAlertKey,
+} from '../features/logistics/authScanFeedback';
+import {
   CameraPreviewState,
   evaluateCameraPreviewFreshness,
   getCameraFeedLabel,
 } from '../features/logistics/cameraPreviewState';
+import { playErrorBeep } from '../utils/playErrorBeep';
 
 interface RobotAuthCameraViewProps {
   mode: 'qr' | 'face';
@@ -144,6 +149,32 @@ export function RobotAuthCameraView({
       ? 'Người gửi giữ khuôn mặt trong khung.'
       : 'Giữ khuôn mặt trong khung.';
   const showRejection = !expired && !isOffline && !!rejectionMessage;
+  const rejectionAlertKey = buildRejectionAlertKey({
+    showRejection,
+    attemptNo,
+    rejectionMessage,
+  });
+  const [cameraErrorFlashActive, setCameraErrorFlashActive] = useState(false);
+  const lastPlayedRejectionKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!rejectionAlertKey) {
+      lastPlayedRejectionKeyRef.current = null;
+      setCameraErrorFlashActive(false);
+      return;
+    }
+    if (lastPlayedRejectionKeyRef.current === rejectionAlertKey) {
+      return;
+    }
+    lastPlayedRejectionKeyRef.current = rejectionAlertKey;
+    setCameraErrorFlashActive(true);
+    void playErrorBeep();
+    const timer = setTimeout(() => {
+      setCameraErrorFlashActive(false);
+    }, AUTH_REJECTION_FLASH_MS);
+    return () => clearTimeout(timer);
+  }, [rejectionAlertKey]);
+
   const cameraProblem = disconnected || isStale || isUnavailable;
   const feedState = !isLive && preview.feedStatus === 'live' ? 'connecting' : preview.feedStatus;
   const feedLabel = getCameraFeedLabel(feedState, isOffline);
@@ -238,12 +269,27 @@ export function RobotAuthCameraView({
 
           {isLive ? (
             <>
+              {cameraErrorFlashActive ? (
+                <>
+                  <View
+                    style={[StyleSheet.absoluteFill, styles.cameraErrorFrameOverlay]}
+                    pointerEvents="none"
+                    testID={`${mode}-camera-error-frame`}
+                  />
+                  <View style={styles.cameraErrorPill} pointerEvents="none">
+                    <Ionicons name="alert-circle" size={16} color="#FFFFFF" accessible={false} />
+                    <AppText style={styles.cameraErrorPillText}>
+                      Quét không hợp lệ · Vui lòng thử lại
+                    </AppText>
+                  </View>
+                </>
+              ) : null}
               <View style={[StyleSheet.absoluteFill, styles.reticleOverlay]} pointerEvents="none">
                 <View testID={`${mode}-scan-guide`} style={{ width: isQr ? guideSize : guideSize * 0.82, height: guideSize }}>
-                  <View style={[styles.corner, styles.topLeft]} />
-                  <View style={[styles.corner, styles.topRight]} />
-                  <View style={[styles.corner, styles.bottomLeft]} />
-                  <View style={[styles.corner, styles.bottomRight]} />
+                  <View style={[styles.corner, cameraErrorFlashActive && styles.cornerError, styles.topLeft]} />
+                  <View style={[styles.corner, cameraErrorFlashActive && styles.cornerError, styles.topRight]} />
+                  <View style={[styles.corner, cameraErrorFlashActive && styles.cornerError, styles.bottomLeft]} />
+                  <View style={[styles.corner, cameraErrorFlashActive && styles.cornerError, styles.bottomRight]} />
                 </View>
               </View>
               <View style={styles.feedStatus} pointerEvents="none" testID={`${mode}-camera-feed-pill`}>
@@ -358,7 +404,31 @@ const styles = StyleSheet.create({
   },
   placeholderTitle: { color: colors.surface, fontSize: 16, lineHeight: 22, fontWeight: '700', textAlign: 'center' },
   reticleOverlay: { alignItems: 'center', justifyContent: 'center' },
+  cameraErrorFrameOverlay: {
+    borderWidth: 4,
+    borderColor: '#EF4444',
+    backgroundColor: 'rgba(239, 68, 68, 0.14)',
+  },
+  cameraErrorPill: {
+    position: 'absolute',
+    top: spacing.sm,
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    borderRadius: radii.pill,
+    backgroundColor: 'rgba(185, 28, 28, 0.94)',
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs,
+  },
+  cameraErrorPillText: {
+    color: colors.surface,
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '700',
+  },
   corner: { position: 'absolute', width: 28, height: 28, borderColor: '#67E8F9' },
+  cornerError: { borderColor: '#EF4444' },
   topLeft: { top: 0, left: 0, borderTopWidth: 4, borderLeftWidth: 4, borderTopLeftRadius: 8 },
   topRight: { top: 0, right: 0, borderTopWidth: 4, borderRightWidth: 4, borderTopRightRadius: 8 },
   bottomLeft: { bottom: 0, left: 0, borderBottomWidth: 4, borderLeftWidth: 4, borderBottomLeftRadius: 8 },

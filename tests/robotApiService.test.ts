@@ -15,6 +15,10 @@ import { createPiEnvelope } from '../src/services/api/envelope';
 import { parseSseMediaEventsChunk, robotApiService } from '../src/services/api/robotApiService';
 import { getServerClockOffsetMs, resetServerClock } from '../src/services/api/serverClock';
 import {
+  AUTH_REJECTION_FLASH_MS,
+  buildRejectionAlertKey,
+} from '../src/features/logistics/authScanFeedback';
+import {
   buildSnapshotSummary,
   getAdaptivePollDelayMs,
   POLL_INTERVAL_ACTIVE_MS,
@@ -1739,5 +1743,57 @@ describe('robot battery normalization, paginated ACTIVE map lookup, and UI contr
     );
     expect(mapSrc).not.toContain('legendBar');
     expect(mapSrc).not.toContain('Đường chỉ đường');
+  });
+
+  it('builds deduplicated 3-second rejection alert keys and wires error beep + red frame into RobotAuthCameraView', () => {
+    expect(AUTH_REJECTION_FLASH_MS).toBe(3000);
+    expect(
+      buildRejectionAlertKey({
+        showRejection: false,
+        attemptNo: 1,
+        rejectionMessage: 'Mã QR không hợp lệ.',
+      }),
+    ).toBeNull();
+    expect(
+      buildRejectionAlertKey({
+        showRejection: true,
+        attemptNo: 1,
+        rejectionMessage: '   ',
+      }),
+    ).toBeNull();
+
+    const attempt1 = buildRejectionAlertKey({
+      showRejection: true,
+      attemptNo: 1,
+      rejectionMessage: 'Khuôn mặt chưa khớp',
+    });
+    const attempt1Duplicate = buildRejectionAlertKey({
+      showRejection: true,
+      attemptNo: 1,
+      rejectionMessage: 'Khuôn mặt chưa khớp',
+    });
+    const attempt2 = buildRejectionAlertKey({
+      showRejection: true,
+      attemptNo: 2,
+      rejectionMessage: 'Khuôn mặt chưa khớp',
+    });
+    expect(attempt1).toBe('attempt:1:Khuôn mặt chưa khớp');
+    expect(attempt1Duplicate).toBe(attempt1);
+    expect(attempt2).toBe('attempt:2:Khuôn mặt chưa khớp');
+    expect(
+      buildRejectionAlertKey({
+        showRejection: true,
+        rejectionMessage: 'Mã QR thuộc nhân viên khác',
+      }),
+    ).toBe('msg:Mã QR thuộc nhân viên khác');
+
+    const cameraSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/components/RobotAuthCameraView.tsx'),
+      'utf8',
+    );
+    expect(cameraSrc).toContain('playErrorBeep');
+    expect(cameraSrc).toContain('AUTH_REJECTION_FLASH_MS');
+    expect(cameraSrc).toContain('camera-error-frame');
+    expect(cameraSrc).toContain('cornerError');
   });
 });

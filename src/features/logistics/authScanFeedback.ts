@@ -1,5 +1,7 @@
 export type ScanMethod = 'QR_CODE' | 'FACE_VERIFICATION';
 
+export const AUTH_REJECTION_FLASH_MS = 3_000;
+
 export interface RejectedAuthAttempt {
   jobId: string;
   jobStepId: string;
@@ -7,6 +9,21 @@ export interface RejectedAuthAttempt {
   method: ScanMethod;
   attemptNo: number;
   reason: string;
+}
+
+export function buildRejectionAlertKey(params: {
+  showRejection: boolean;
+  attemptNo?: number;
+  rejectionMessage?: string | null;
+}): string | null {
+  const trimmed = params.rejectionMessage?.trim() ?? '';
+  if (!params.showRejection || !trimmed) {
+    return null;
+  }
+  if (typeof params.attemptNo === 'number' && Number.isFinite(params.attemptNo)) {
+    return `attempt:${params.attemptNo}:${trimmed}`;
+  }
+  return `msg:${trimmed}`;
 }
 
 export function parseRejectedAuthAttempt(value: unknown): RejectedAuthAttempt | null {
