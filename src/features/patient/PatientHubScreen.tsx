@@ -41,10 +41,6 @@ import {
   MapRobotPose,
   MapPlanPoint,
 } from '../../components/map/BackendHospitalMap';
-import {
-  formatRoomDisplayLabel,
-  resolveClinicalRoomStyle,
-} from '../../components/map/mapPalette';
 import { apiClient, robotApiService } from '../../services/api';
 import { getServerNowMs } from '../../services/api/serverClock';
 import { resolveSosLocationFromRuntime } from '../emergency/sosPoseValidation';
@@ -180,7 +176,6 @@ export function PatientHubScreen({ route, navigation }: Props) {
   const [manualMapInIdle, setManualMapInIdle] = useState<boolean>(false);
   const manualMapInIdleRef = useRef<boolean>(false);
   manualMapInIdleRef.current = manualMapInIdle;
-  const [inspectedRoomKey, setInspectedRoomKey] = useState<string | null>(null);
   const [sosNoticeBanner, setSosNoticeBanner] = useState<string | null>(null);
   const lastSosReturnAtRef = useRef<number | null>(null);
   const wasNavigatingRef = useRef<boolean>(false);
@@ -926,55 +921,6 @@ export function PatientHubScreen({ route, navigation }: Props) {
     return filtered.length > 0 ? filtered : endpoints;
   }, [endpoints, activeMap.mapId]);
 
-  const floorDirectoryRooms = useMemo(() => {
-    const presRooms = (presentationDoc?.features ?? [])
-      .filter((f) => f.type === 'ROOM' && f.roomPublicVisible !== false)
-      .map((f, idx) => {
-        const label = formatRoomDisplayLabel(f);
-        if (!label) return null;
-        const visual = resolveClinicalRoomStyle({
-          roomType: f.roomType,
-          rawColor: f.color,
-          roomCode: f.roomCode,
-        });
-        return {
-          key: f.id || f.roomCode || `${label}-${idx}`,
-          label,
-          categoryLabel: visual.categoryLabel,
-          dotColor: visual.dotColor,
-        };
-      })
-      .filter((item): item is NonNullable<typeof item> => item !== null);
-
-    if (presRooms.length > 0) {
-      const uniqueByLabel = new Map<string, (typeof presRooms)[number]>();
-      for (const room of presRooms) {
-        if (!uniqueByLabel.has(room.label.toLowerCase())) {
-          uniqueByLabel.set(room.label.toLowerCase(), room);
-        }
-      }
-      return Array.from(uniqueByLabel.values()).sort((a, b) =>
-        a.label.localeCompare(b.label, 'vi'),
-      );
-    }
-
-    return mapEndpoints
-      .map((ep, idx) => {
-        const label = formatRoomDisplayLabel({
-          label: ep.endpointName,
-          roomCode: ep.endpointCode,
-        });
-        if (!label) return null;
-        return {
-          key: ep.endpointId || ep.endpointCode || `ep-${idx}`,
-          label,
-          categoryLabel: 'Điểm đến',
-          dotColor: '#0284C7',
-        };
-      })
-      .filter((item): item is NonNullable<typeof item> => item !== null);
-  }, [mapEndpoints, presentationDoc?.features]);
-
   const activeDestinationEndpoint = useMemo(() => {
     if (!planEndpointId && !planEndpointName) return undefined;
     return mapEndpoints.find(
@@ -1249,11 +1195,6 @@ export function PatientHubScreen({ route, navigation }: Props) {
   );
 
   const hasActiveRoute = isNavigationActive;
-  useEffect(() => {
-    if (hasActiveRoute) {
-      setInspectedRoomKey(null);
-    }
-  }, [hasActiveRoute]);
 
   const padTop = Math.max(insets.top, spacing.xs + 2);
   const padBottom = Math.max(insets.bottom, spacing.xs + 2);
@@ -1295,7 +1236,6 @@ export function PatientHubScreen({ route, navigation }: Props) {
             presentation={presentationDoc}
             token={authToken}
             selectedEndpointId={hasActiveRoute ? planEndpointId : null}
-            highlightedRoomKey={!hasActiveRoute ? inspectedRoomKey : null}
             robotPose={robotPose}
             isPoseLive={isPoseLive}
             poseEpoch={poseEpoch}
@@ -1306,7 +1246,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
       </View>
 
       {/* ======================================================== */}
-      {/* CỘT PHẢI: THÔNG TIN CHỈ ĐƯỜNG HOẶC DANH SÁCH PHÒNG TẦNG  */}
+      {/* CỘT PHẢI: THÔNG TIN CHỈ ĐƯỜNG HOẶC TRẠNG THÁI BẢN ĐỒ     */}
       {/* ======================================================== */}
       <View style={styles.landscapeControlColumn}>
         <ScrollView
@@ -1497,77 +1437,15 @@ export function PatientHubScreen({ route, navigation }: Props) {
                   </View>
                 </View>
 
-                {floorDirectoryRooms.length > 0 ? (
-                  <View style={styles.directorySection}>
-                    <View style={styles.directoryHeaderRow}>
-                      <AppText style={styles.directoryTitle} numberOfLines={1}>
-                        KHU VỰC TRÊN BẢN ĐỒ
-                      </AppText>
-                      {inspectedRoomKey ? (
-                        <Pressable
-                          onPress={() => setInspectedRoomKey(null)}
-                          hitSlop={6}
-                        >
-                          <AppText style={styles.directoryClearText}>Bỏ chọn</AppText>
-                        </Pressable>
-                      ) : null}
-                    </View>
-                    <AppText style={styles.directoryHintText}>
-                      Chạm phòng để làm nổi bật trên bản đồ
+                <View style={styles.idleRouteNotice}>
+                  <Ionicons name="eye-outline" size={20} color={colors.textSecondary} />
+                  <View style={{ flex: 1, gap: 4 }}>
+                    <AppText style={styles.idleNoticeTitle}>Chưa có lộ trình chỉ đường</AppText>
+                    <AppText variant="caption" style={styles.idleNoticeSub}>
+                      Bản đồ đang hiển thị vị trí robot theo thời gian thực. Khi nhận nhiệm vụ dẫn đường hoặc giao hàng, lộ trình chỉ dẫn sẽ tự động hiện tại đây.
                     </AppText>
-
-                    <View style={styles.directoryChipsWrap}>
-                      {floorDirectoryRooms.map((room) => {
-                        const isChecked = inspectedRoomKey === room.key;
-                        return (
-                          <Pressable
-                            key={room.key}
-                            onPress={() =>
-                              setInspectedRoomKey((prev) =>
-                                prev === room.key ? null : room.key,
-                              )
-                            }
-                            accessibilityRole="button"
-                            accessibilityLabel={`Định vị ${room.label} trên bản đồ`}
-                            style={({ pressed }) => [
-                              styles.directoryChip,
-                              isChecked && styles.directoryChipActive,
-                              pressed && { opacity: 0.84 },
-                            ]}
-                          >
-                            <View
-                              style={[
-                                styles.directoryChipDot,
-                                {
-                                  backgroundColor: isChecked ? '#FFFFFF' : room.dotColor,
-                                },
-                              ]}
-                            />
-                            <AppText
-                              style={[
-                                styles.directoryChipLabel,
-                                isChecked && styles.directoryChipLabelActive,
-                              ]}
-                              numberOfLines={1}
-                            >
-                              {room.label}
-                            </AppText>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
                   </View>
-                ) : (
-                  <View style={styles.idleRouteNotice}>
-                    <Ionicons name="eye-outline" size={20} color={colors.textSecondary} />
-                    <View style={{ flex: 1, gap: 4 }}>
-                      <AppText style={styles.idleNoticeTitle}>Chưa có lộ trình chỉ đường</AppText>
-                      <AppText variant="caption" style={styles.idleNoticeSub}>
-                        Bản đồ đang hiển thị vị trí robot theo thời gian thực. Khi nhận nhiệm vụ dẫn đường hoặc giao hàng, lộ trình chỉ dẫn sẽ tự động hiện tại đây.
-                      </AppText>
-                    </View>
-                  </View>
-                )}
+                </View>
               </View>
             )}
           </View>
@@ -1882,66 +1760,6 @@ const styles = StyleSheet.create({
     color: colors.textSecondary,
     fontSize: 11.5,
     fontVariant: ['tabular-nums'],
-  },
-  directorySection: {
-    gap: 6,
-  },
-  directoryHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  directoryTitle: {
-    color: colors.textMuted,
-    fontSize: 11.5,
-    fontWeight: '800',
-    letterSpacing: 0.4,
-  },
-  directoryHintText: {
-    color: colors.textSecondary,
-    fontSize: 11,
-    fontWeight: '500',
-  },
-  directoryClearText: {
-    color: colors.heroSurface,
-    fontSize: 11.5,
-    fontWeight: '700',
-  },
-  directoryChipsWrap: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 7,
-  },
-  directoryChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: '#F8FAFC',
-    borderWidth: 1,
-    borderColor: '#CBD5E1',
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    borderRadius: radii.pill,
-  },
-  directoryChipActive: {
-    backgroundColor: colors.heroSurface,
-    borderColor: colors.heroSurface,
-  },
-  directoryChipDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-  },
-  directoryChipLabel: {
-    color: colors.textPrimary,
-    fontSize: 12.5,
-    fontWeight: '600',
-    maxWidth: 140,
-  },
-  directoryChipLabelActive: {
-    color: '#FFFFFF',
-    fontWeight: '700',
   },
   faceToggleBtn: {
     flexDirection: 'row',
