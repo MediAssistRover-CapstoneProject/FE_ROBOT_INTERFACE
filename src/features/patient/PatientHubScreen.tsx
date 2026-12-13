@@ -1563,6 +1563,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
               expectedPersonName={activeAuthOverlay.expectedPersonName}
               pickupLocationLabel={activeAuthOverlay.pickupLocationLabel}
               deliveryLocationLabel={activeAuthOverlay.deliveryLocationLabel}
+              robotBatteryPercent={robotBatteryPercent}
               active={isFocused && isAppActive}
               onSuccessComplete={handleAuthCompleteOrDismiss}
               onDismiss={handleAuthCompleteOrDismiss}
@@ -1580,6 +1581,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
               stepCode={activeAuthOverlay.stepCode}
               purpose={activeAuthOverlay.purpose}
               expiresAt={activeAuthOverlay.expiresAt}
+              robotBatteryPercent={robotBatteryPercent}
               active={isFocused && isAppActive}
               onSuccessComplete={handleAuthCompleteOrDismiss}
               onDismiss={handleAuthCompleteOrDismiss}

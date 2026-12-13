@@ -1796,4 +1796,29 @@ describe('robot battery normalization, paginated ACTIVE map lookup, and UI contr
     expect(cameraSrc).toContain('camera-error-frame');
     expect(cameraSrc).toContain('cornerError');
   });
+
+  it('passes robotBatteryPercent into FaceVerificationScreen, QrStaffCameraOverlay, and RobotAuthCameraView', () => {
+    const cameraSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/components/RobotAuthCameraView.tsx'),
+      'utf8',
+    );
+    const faceSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/features/logistics/FaceVerificationScreen.tsx'),
+      'utf8',
+    );
+    const qrSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/components/QrStaffCameraOverlay.tsx'),
+      'utf8',
+    );
+    const hubSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/features/patient/PatientHubScreen.tsx'),
+      'utf8',
+    );
+
+    expect(cameraSrc).toContain('RobotBatteryBadge');
+    expect(cameraSrc).toContain('-camera-battery-badge');
+    expect(faceSrc).toContain('robotBatteryPercent={robotBatteryPercent}');
+    expect(qrSrc).toContain('robotBatteryPercent={robotBatteryPercent}');
+    expect(hubSrc.match(/robotBatteryPercent=\{robotBatteryPercent\}/g)?.length).toBeGreaterThanOrEqual(3);
+  });
 });

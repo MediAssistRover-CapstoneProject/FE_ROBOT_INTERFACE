@@ -35,6 +35,7 @@ export interface FaceVerificationScreenProps {
   expectedPersonName?: string | null;
   pickupLocationLabel?: string | null;
   deliveryLocationLabel?: string | null;
+  robotBatteryPercent?: number | null;
   active?: boolean;
   onSuccessComplete?: (completedStepId: string | null, sessionKey?: string | null) => void;
   onDismiss?: (
@@ -70,6 +71,7 @@ export function FaceVerificationScreen({
   expectedPersonName,
   pickupLocationLabel,
   deliveryLocationLabel,
+  robotBatteryPercent,
   active = true,
   onSuccessComplete,
   onDismiss,
@@ -312,6 +314,7 @@ export function FaceVerificationScreen({
       attemptNo={attempt?.attemptNo}
       isOffline={viewState.isOffline}
       expired={viewState.phase === 'expired' || viewState.remainingSec === 0}
+      robotBatteryPercent={robotBatteryPercent}
       onReconnect={reconnect}
       liveStreamHtml={streamConfig?.html ?? null}
       liveStreamKey={streamConfig?.reloadKey ?? null}

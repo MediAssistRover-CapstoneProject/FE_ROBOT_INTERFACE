@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import WebView from 'react-native-webview';
+import { RobotBatteryBadge } from './RobotBatteryBadge';
 import { AppText } from './ui';
 import { colors, radii, spacing } from '../theme';
 import { getServerNowMs } from '../services/api/serverClock';
@@ -38,6 +39,7 @@ interface RobotAuthCameraViewProps {
   attemptNo?: number;
   isOffline?: boolean;
   expired?: boolean;
+  robotBatteryPercent?: number | null;
   onReconnect?: () => void;
   liveStreamHtml?: string | null;
   liveStreamKey?: string | null;
@@ -64,6 +66,7 @@ export function RobotAuthCameraView({
   attemptNo,
   isOffline = false,
   expired = false,
+  robotBatteryPercent,
   onReconnect,
   liveStreamHtml,
   liveStreamKey,
@@ -188,6 +191,14 @@ export function RobotAuthCameraView({
     <View style={styles.root} testID={testID}>
       <View style={[styles.header, compact && styles.headerCompact]}>
         <View style={styles.heading}>
+          {robotBatteryPercent !== undefined ? (
+            <RobotBatteryBadge
+              percent={robotBatteryPercent}
+              theme="light"
+              compact
+              testID={`${mode}-camera-battery-badge`}
+            />
+          ) : null}
           <Ionicons name={scanIcon} size={compact ? 22 : 30} color={palette.accent} accessible={false} />
           <AppText accessibilityRole="header" style={[styles.title, compact && styles.titleCompact]}>{title}</AppText>
         </View>

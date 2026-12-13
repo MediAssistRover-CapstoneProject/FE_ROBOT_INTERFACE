@@ -20,6 +20,7 @@ interface QrStaffCameraOverlayProps {
   stepCode?: string | null;
   purpose?: 'DELIVERY_SENDER' | 'DELIVERY_RECEIVER';
   expiresAt?: string | null;
+  robotBatteryPercent?: number | null;
   active: boolean;
   onSuccessComplete: (completedStepId: string | null) => void;
   onDismiss: (stepId: string | null) => void;
@@ -35,6 +36,7 @@ export function QrStaffCameraOverlay({
   stepCode,
   purpose,
   expiresAt,
+  robotBatteryPercent,
   active,
   onSuccessComplete,
   onDismiss,
@@ -282,6 +284,7 @@ export function QrStaffCameraOverlay({
       rejectionMessage={attempt ? qrRejectionText(attempt.reason) ?? 'Mã QR chưa được chấp nhận. Vui lòng thử lại.' : feedback}
       attemptNo={attempt?.attemptNo}
       expired={isExpired}
+      robotBatteryPercent={robotBatteryPercent}
       onReconnect={reconnect}
       liveStreamHtml={streamConfig?.html ?? null}
       liveStreamKey={streamConfig?.reloadKey ?? null}
