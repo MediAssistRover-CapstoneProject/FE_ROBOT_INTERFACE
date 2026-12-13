@@ -345,7 +345,6 @@ export function RobotAuthCameraView({
             </View>
             {showRejection ? (
               <View style={styles.rejectionPanel} accessibilityRole="alert" accessibilityLiveRegion="polite">
-                <AppText style={styles.rejectionLabel}>{attemptNo ? `Lần quét ${attemptNo}` : 'Phản hồi xác thực'}</AppText>
                 <AppText style={styles.rejectionMessage}>{rejectionMessage}</AppText>
               </View>
             ) : (
@@ -471,9 +470,8 @@ const styles = StyleSheet.create({
   statusCompact: { fontSize: 14, lineHeight: 20 },
   rejectionPanel: {
     backgroundColor: colors.dangerSurface, borderColor: '#F2B8BB', borderWidth: 1,
-    borderRadius: radii.sm, padding: spacing.sm, gap: 2,
+    borderRadius: radii.sm, padding: spacing.sm,
   },
-  rejectionLabel: { color: colors.dangerDark, fontSize: 13, lineHeight: 18, fontWeight: '600' },
   rejectionMessage: { color: colors.dangerDark, fontSize: 15, lineHeight: 21, fontWeight: '700' },
   reconnectBtn: {
     minHeight: 44, flexDirection: 'row', alignItems: 'center',

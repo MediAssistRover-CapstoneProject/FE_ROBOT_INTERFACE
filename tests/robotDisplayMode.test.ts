@@ -13,6 +13,7 @@ import {
   buildNavigationLegKey,
   computeVoiceSpeakingWindowMs,
   isNavigationGuidanceActive,
+  isSosReturnMapStep,
   resolveRobotDisplayMode,
   resolveRobotFaceExpression,
 } from '../src/features/patient/robotDisplayMode';
@@ -593,5 +594,50 @@ describe('resolveRobotFaceExpression', () => {
       globalThis.fetch = originalFetch;
       robotMapService.resetViewerCache();
     }
+  });
+
+  it('keeps the tablet on Map across SOS return steps and switches to navigation_map on MOVE_SOS', () => {
+    expect(isSosReturnMapStep('PREPARE_SOS')).toBe(true);
+    expect(isSosReturnMapStep('ANNOUNCE_RETURN_SOS')).toBe(true);
+    expect(isSosReturnMapStep('MOVE_SOS')).toBe(true);
+    expect(isSosReturnMapStep('ARRIVAL_SOS')).toBe(true);
+    expect(isSosReturnMapStep('AUTH_RECEIVER')).toBe(false);
+    expect(isSosReturnMapStep(null)).toBe(false);
+
+    expect(
+      resolveRobotDisplayMode({
+        hasAuthOverlay: false,
+        hasPlannedPath: false,
+        guidance: null,
+        selectedStepType: 'INTERACT',
+        selectedStepCode: 'ANNOUNCE_RETURN_SOS',
+        activeVoice: SAMPLE_VOICE,
+        manualMapPreference: false,
+      }),
+    ).toBe('idle_map');
+
+    expect(
+      resolveRobotDisplayMode({
+        hasAuthOverlay: false,
+        hasPlannedPath: false,
+        guidance: null,
+        selectedStepType: null,
+        selectedStepCode: 'PREPARE_SOS',
+        activeVoice: null,
+        manualMapPreference: false,
+      }),
+    ).toBe('idle_map');
+
+    expect(
+      resolveRobotDisplayMode({
+        hasAuthOverlay: false,
+        hasPlannedPath: false,
+        guidance: null,
+        selectedStepType: null,
+        selectedStepCode: 'MOVE_SOS',
+        activeVoice: SAMPLE_VOICE,
+        manualMapPreference: false,
+      }),
+    ).toBe('navigation_map');
   });
 });

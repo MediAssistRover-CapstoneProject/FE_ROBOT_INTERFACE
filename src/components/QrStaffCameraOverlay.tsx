@@ -23,11 +23,15 @@ interface QrStaffCameraOverlayProps {
   robotBatteryPercent?: number | null;
   active: boolean;
   onSuccessComplete: (completedStepId: string | null) => void;
-  onDismiss: (stepId: string | null) => void;
+  onDismiss: (
+    stepId: string | null,
+    reason?: 'expired' | 'cancelled' | 'step_changed',
+  ) => void;
 }
 
 const VERIFY_POLL_MS = 1500;
 const SUCCESS_DISPLAY_MS = 1_800;
+const EXPIRED_DISMISS_MS = 2_200;
 
 export function QrStaffCameraOverlay({
   jobId,
@@ -76,6 +80,17 @@ export function QrStaffCameraOverlay({
   onSuccessRef.current = onSuccessComplete;
   const onDismissRef = useRef(onDismiss);
   onDismissRef.current = onDismiss;
+  const dismissedRef = useRef(false);
+
+  useEffect(() => {
+    dismissedRef.current = false;
+  }, [authJobStepId, jobId]);
+
+  const triggerDismiss = (reason?: 'expired' | 'cancelled' | 'step_changed') => {
+    if (dismissedRef.current) return;
+    dismissedRef.current = true;
+    onDismissRef.current(authJobStepId, reason);
+  };
 
   const participant =
     purpose === 'DELIVERY_SENDER' || stepCode?.toUpperCase().includes('SENDER')
@@ -199,12 +214,22 @@ export function QrStaffCameraOverlay({
               ) ||
               stepResult.jobStatus === 'SUCCEEDED')
           ) {
-            onDismissRef.current(authJobStepId);
+            const dismissReason =
+              stepResult.stepStatus === 'TIMED_OUT'
+                ? 'expired'
+                : (stepResult.authMethod && stepResult.authMethod !== 'QR_CODE') ||
+                    (authJobStepId &&
+                      stepResult.selectedJobStepId &&
+                      stepResult.selectedJobStepId.toLowerCase() !== authJobStepId.toLowerCase()) ||
+                    stepResult.jobStatus === 'SUCCEEDED'
+                  ? 'step_changed'
+                  : 'cancelled';
+            triggerDismiss(dismissReason);
             return;
           }
 
           if (isExpired && !activeWindow) {
-            onDismissRef.current(authJobStepId);
+            triggerDismiss('expired');
             return;
           }
 
@@ -225,7 +250,7 @@ export function QrStaffCameraOverlay({
               (snap.selectedStepType !== 'AUTHENTICATE' ||
                 (authJobStepId && snap.selectedJobStepId !== authJobStepId))
             ) {
-              onDismissRef.current(authJobStepId);
+              triggerDismiss(isExpired ? 'expired' : 'step_changed');
               return;
             }
           }
@@ -247,6 +272,17 @@ export function QrStaffCameraOverlay({
       if (timer) clearTimeout(timer);
     };
   }, [active, authJobStepId, isExpired, jobId, phase]);
+
+  // Khi hết thời gian quét QR (00:00), tự đóng lớp phủ và quay lại bản đồ cập nhật đường về SOS
+  useEffect(() => {
+    if (phase !== 'scanning' || !active || !isExpired) return;
+    const timer = setTimeout(() => {
+      if (dismissedRef.current) return;
+      dismissedRef.current = true;
+      onDismissRef.current(authJobStepId, 'expired');
+    }, EXPIRED_DISMISS_MS);
+    return () => clearTimeout(timer);
+  }, [active, authJobStepId, isExpired, phase]);
 
   // Sau khi hiển thị dấu tích thành công + tiếng "tin", tự động quay lại Map
   useEffect(() => {

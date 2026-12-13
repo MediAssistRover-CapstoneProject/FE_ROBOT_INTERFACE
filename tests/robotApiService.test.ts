@@ -1795,6 +1795,7 @@ describe('robot battery normalization, paginated ACTIVE map lookup, and UI contr
     expect(cameraSrc).toContain('AUTH_REJECTION_FLASH_MS');
     expect(cameraSrc).toContain('camera-error-frame');
     expect(cameraSrc).toContain('cornerError');
+    expect(cameraSrc).not.toContain('Lần quét');
   });
 
   it('passes robotBatteryPercent into FaceVerificationScreen, QrStaffCameraOverlay, and RobotAuthCameraView', () => {
@@ -1820,5 +1821,22 @@ describe('robot battery normalization, paginated ACTIVE map lookup, and UI contr
     expect(faceSrc).toContain('robotBatteryPercent={robotBatteryPercent}');
     expect(qrSrc).toContain('robotBatteryPercent={robotBatteryPercent}');
     expect(hubSrc.match(/robotBatteryPercent=\{robotBatteryPercent\}/g)?.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('auto-dismisses QR overlay on expiry and returns directly to Map with immediate SOS snapshot refresh', () => {
+    const qrSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/components/QrStaffCameraOverlay.tsx'),
+      'utf8',
+    );
+    const hubSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/features/patient/PatientHubScreen.tsx'),
+      'utf8',
+    );
+
+    expect(qrSrc).toContain('EXPIRED_DISMISS_MS');
+    expect(qrSrc).toContain("'expired'");
+    expect(hubSrc).toContain("if (reasonOrSession === 'expired')");
+    expect(hubSrc).toContain('setManualMapInIdle(true)');
+    expect(hubSrc).toContain("refreshSnapshotNow('auth_expired_return_to_map')");
   });
 });

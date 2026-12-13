@@ -22,6 +22,7 @@ import {
   buildNavigationLegKey,
   computeVoiceSpeakingWindowMs,
   isNavigationGuidanceActive,
+  isSosReturnMapStep,
   resolveRobotDisplayMode,
   resolveRobotFaceExpression,
 } from './robotDisplayMode';
@@ -153,12 +154,14 @@ export function PatientHubScreen({ route, navigation }: Props) {
     activeJobId: string | null;
     selectedJobStepId: string | null;
     selectedStepType: string | null;
+    selectedStepCode: string | null;
     robotStatus: string;
     legKey: string | null;
   }>({
     activeJobId: null,
     selectedJobStepId: null,
     selectedStepType: null,
+    selectedStepCode: null,
     robotStatus: 'IDLE',
     legKey: null,
   });
@@ -385,6 +388,11 @@ export function PatientHubScreen({ route, navigation }: Props) {
         typeof nextStepType === 'string' && nextStepType.trim()
           ? nextStepType.trim().toUpperCase()
           : null;
+      const nextStepCode = snap.selectedStepCode ?? null;
+      const nextStepCodeUpper =
+        typeof nextStepCode === 'string' && nextStepCode.trim()
+          ? nextStepCode.trim().toUpperCase()
+          : null;
       const nextRobotStatus = snap.status || 'IDLE';
       const nextStatusUpper = nextRobotStatus.trim().toUpperCase();
 
@@ -393,14 +401,18 @@ export function PatientHubScreen({ route, navigation }: Props) {
         typeof prevStep.selectedStepType === 'string' && prevStep.selectedStepType.trim()
           ? prevStep.selectedStepType.trim().toUpperCase()
           : null;
-      const wasMoveStep = prevStepTypeUpper === 'MOVE';
-      const isMoveStep = nextStepTypeUpper === 'MOVE';
+      const prevStepCodeUpper =
+        typeof prevStep.selectedStepCode === 'string' && prevStep.selectedStepCode.trim()
+          ? prevStep.selectedStepCode.trim().toUpperCase()
+          : null;
+      const wasMoveStep = prevStepTypeUpper === 'MOVE' || prevStepCodeUpper === 'MOVE_SOS';
+      const isMoveStep = nextStepTypeUpper === 'MOVE' || nextStepCodeUpper === 'MOVE_SOS';
       const isNonMoveJobStep = nextStepTypeUpper !== null && !isMoveStep;
 
       setActiveJobId(nextJobId);
       setSelectedJobStepId(nextStepId);
       setSelectedStepType(nextStepType);
-      setSelectedStepCode(snap.selectedStepCode ?? null);
+      setSelectedStepCode(nextStepCode);
       setRobotStatus(nextRobotStatus);
       setMqttConnected(Boolean(snap.mqttConnected));
       const nextBatteryPercent = resolveRobotBatteryPercent(snap);
@@ -610,6 +622,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
         activeJobId: nextJobId,
         selectedJobStepId: nextStepId,
         selectedStepType: nextStepType,
+        selectedStepCode: nextStepCode,
         robotStatus: nextRobotStatus,
         legKey: resolvedLegKey,
       };
@@ -621,6 +634,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
             ? snap.backendGuidance
             : null,
         selectedStepType: nextStepType,
+        selectedStepCode: nextStepCode,
         robotStatus: nextRobotStatus,
         hasArrivedAtDestination: snapArrived,
       });
@@ -630,9 +644,14 @@ export function PatientHubScreen({ route, navigation }: Props) {
         setActiveVoice(null);
       }
 
-      if (isDeliverySosStep(snap.selectedStepCode) && activeAuthOverlayRef.current) {
-        activeAuthOverlayRef.current = null;
-        setActiveAuthOverlay(null);
+      if (isDeliverySosStep(snap.selectedStepCode)) {
+        if (activeAuthOverlayRef.current) {
+          activeAuthOverlayRef.current = null;
+          setActiveAuthOverlay(null);
+        }
+        if (isSosReturnMapStep(snap.selectedStepCode)) {
+          setManualMapInIdle(true);
+        }
       }
       if (snap.activeJobId && snap.selectedStepType === 'AUTHENTICATE' && snap.selectedStepCode !== 'AUTH_SOS') {
         latestAuthSnapRef.current = snap;
@@ -653,6 +672,10 @@ export function PatientHubScreen({ route, navigation }: Props) {
       typeof snap.selectedStepType === 'string' && snap.selectedStepType.trim()
         ? snap.selectedStepType.trim().toUpperCase()
         : null;
+    const snapStepCodeUpper =
+      typeof snap.selectedStepCode === 'string' && snap.selectedStepCode.trim()
+        ? snap.selectedStepCode.trim().toUpperCase()
+        : null;
     const snapStatusUpper = (snap.status || 'IDLE').trim().toUpperCase();
     const isStandaloneMoving =
       snapStepTypeUpper === null &&
@@ -660,7 +683,10 @@ export function PatientHubScreen({ route, navigation }: Props) {
       snapStatusUpper !== 'IDLE' &&
       snapStatusUpper !== 'OFFLINE' &&
       (hasPlanPoints || snapStatusUpper === 'BUSY');
-    const shouldFetchGuidance = snapStepTypeUpper === 'MOVE' || isStandaloneMoving;
+    const shouldFetchGuidance =
+      snapStepTypeUpper === 'MOVE' ||
+      snapStepCodeUpper === 'MOVE_SOS' ||
+      isStandaloneMoving;
 
     const reqLegKey = buildNavigationLegKey({
       activeJobId: snap.activeJobId ?? null,
@@ -706,7 +732,17 @@ export function PatientHubScreen({ route, navigation }: Props) {
             typeof activeStep.selectedStepType === 'string' && activeStep.selectedStepType.trim()
               ? activeStep.selectedStepType.trim().toUpperCase()
               : null;
-          if (activeStepUpper !== null && activeStepUpper !== 'MOVE') return;
+          const activeStepCodeUpper =
+            typeof activeStep.selectedStepCode === 'string' && activeStep.selectedStepCode.trim()
+              ? activeStep.selectedStepCode.trim().toUpperCase()
+              : null;
+          if (
+            activeStepUpper !== null &&
+            activeStepUpper !== 'MOVE' &&
+            activeStepCodeUpper !== 'MOVE_SOS'
+          ) {
+            return;
+          }
           if (
             activeStepUpper === null &&
             ['IDLE', 'OFFLINE'].includes(activeStep.robotStatus.trim().toUpperCase())
@@ -1059,6 +1095,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
     hasPlannedPath: Boolean(plannedPath),
     guidance,
     selectedStepType,
+    selectedStepCode,
     robotStatus,
     hasArrivedAtDestination,
   });
@@ -1089,7 +1126,9 @@ export function PatientHubScreen({ route, navigation }: Props) {
         setActiveVoice(voice);
         setFaceClockNowMs(getServerNowMs());
       }
-      if (voice?.status === 'ACTIVE' && manualMapInIdleRef.current) setManualMapInIdle(false);
+      if (voice?.status === 'ACTIVE' && manualMapInIdleRef.current && !isSosReturnMapStep(selectedStepCode)) {
+        setManualMapInIdle(false);
+      }
     };
     const poll = async () => {
       if (cancelled) return;
@@ -1169,6 +1208,7 @@ export function PatientHubScreen({ route, navigation }: Props) {
     hasPlannedPath: Boolean(plannedPath),
     guidance,
     selectedStepType,
+    selectedStepCode,
     activeJobId,
     selectedJobStepId,
     robotStatus,
@@ -1223,21 +1263,30 @@ export function PatientHubScreen({ route, navigation }: Props) {
   const handleAuthCompleteOrDismiss = useCallback(
     (
       stepId: string | null,
-      _reasonOrSession?: string | null,
+      reasonOrSession?: string | null,
       maybeSessionKey?: string | null,
     ) => {
       if (stepId) {
         handledAuthStepIdsRef.current.add(stepId);
       }
-      const sessionKey = maybeSessionKey ?? _reasonOrSession;
+      const sessionKey = maybeSessionKey ?? reasonOrSession;
       if (
         typeof sessionKey === 'string' &&
         sessionKey.includes(':')
       ) {
         handledAuthSessionKeysRef.current.add(sessionKey);
       }
+      if (reasonOrSession === 'expired') {
+        setManualMapInIdle(true);
+        arrivedLegKeyRef.current = null;
+        setArrivedLegKey(null);
+        secondaryFetchedAtRef.current.guidanceAt = 0;
+      }
       activeAuthOverlayRef.current = null;
       setActiveAuthOverlay(null);
+      if (reasonOrSession === 'expired') {
+        streamControllerRef.current?.refreshSnapshotNow('auth_expired_return_to_map');
+      }
     },
     [],
   );

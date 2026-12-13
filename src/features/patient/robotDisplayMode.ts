@@ -20,12 +20,25 @@ export interface RobotDisplayModeInput {
   hasPlannedPath: boolean;
   guidance: NavigationGuidanceResult | null;
   selectedStepType?: string | null;
+  selectedStepCode?: string | null;
   activeJobId?: string | null;
   selectedJobStepId?: string | null;
   robotStatus?: string | null;
   hasArrivedAtDestination?: boolean;
   activeVoice: ActiveVoiceInteractionSummary | null;
   manualMapPreference?: boolean;
+}
+
+const SOS_RETURN_MAP_STEPS = new Set([
+  'PREPARE_SOS',
+  'ANNOUNCE_RETURN_SOS',
+  'MOVE_SOS',
+  'ARRIVAL_SOS',
+]);
+
+export function isSosReturnMapStep(stepCode?: string | null): boolean {
+  const normalized = normalizeUpper(stepCode);
+  return normalized !== null && SOS_RETURN_MAP_STEPS.has(normalized);
 }
 
 export interface NavigationLegKeyInput {
@@ -122,6 +135,7 @@ export function isNavigationGuidanceActive(
     | 'hasPlannedPath'
     | 'guidance'
     | 'selectedStepType'
+    | 'selectedStepCode'
     | 'robotStatus'
     | 'hasArrivedAtDestination'
   >,
@@ -131,7 +145,8 @@ export function isNavigationGuidanceActive(
   }
 
   const stepType = normalizeUpper(input.selectedStepType);
-  if (stepType === 'MOVE') {
+  const stepCode = normalizeUpper(input.selectedStepCode);
+  if (stepType === 'MOVE' || stepCode === 'MOVE_SOS') {
     return true;
   }
   if (stepType !== null) {
@@ -171,6 +186,9 @@ export function resolveRobotDisplayMode(
   }
   if (isNavigationGuidanceActive(input)) {
     return 'navigation_map';
+  }
+  if (isSosReturnMapStep(input.selectedStepCode)) {
+    return 'idle_map';
   }
   const stepType = normalizeUpper(input.selectedStepType);
   if (input.activeVoice !== null || stepType === 'INTERACT') {

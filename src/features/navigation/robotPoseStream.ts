@@ -646,6 +646,11 @@ export class RobotRealtimeStreamController {
     void this.triggerFallbackSnapshot('return_to_map', true);
   }
 
+  public refreshSnapshotNow(reason = 'manual_refresh'): void {
+    if (this.disposed || !this.started) return;
+    void this.triggerFallbackSnapshot(reason, true);
+  }
+
   public getMetrics(): PoseStreamDiagnosticsMetrics {
     const diag = this.guard.getDiagnostics();
     const elapsedMinutes = Math.max(1 / 60, (Date.now() - this.startedAtMs) / 60_000);
