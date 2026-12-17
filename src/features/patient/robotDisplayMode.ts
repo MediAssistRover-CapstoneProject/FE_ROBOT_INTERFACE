@@ -25,6 +25,7 @@ export interface RobotDisplayModeInput {
   selectedJobStepId?: string | null;
   robotStatus?: string | null;
   hasArrivedAtDestination?: boolean;
+  hasVoiceDirections?: boolean;
   activeVoice: ActiveVoiceInteractionSummary | null;
   manualMapPreference?: boolean;
 }
@@ -191,6 +192,10 @@ export function resolveRobotDisplayMode(
     return 'idle_map';
   }
   const stepType = normalizeUpper(input.selectedStepType);
+  const isActiveJobInteract = stepType === 'INTERACT' && Boolean(normalizeLower(input.activeJobId));
+  if (input.hasVoiceDirections === true && !isActiveJobInteract) {
+    return 'navigation_map';
+  }
   if (input.activeVoice !== null || stepType === 'INTERACT') {
     return 'robot_face';
   }

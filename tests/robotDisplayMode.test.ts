@@ -640,4 +640,76 @@ describe('resolveRobotFaceExpression', () => {
       }),
     ).toBe('navigation_map');
   });
+
+  it('switches to navigation_map for stationary voice walking directions and returns to robot_face when cleared', () => {
+    // Active voice conversation with stationary directions -> opens map
+    expect(
+      resolveRobotDisplayMode({
+        hasAuthOverlay: false,
+        hasPlannedPath: false,
+        guidance: null,
+        selectedStepType: null,
+        robotStatus: 'IDLE',
+        hasVoiceDirections: true,
+        activeVoice: SAMPLE_VOICE,
+        manualMapPreference: false,
+      }),
+    ).toBe('navigation_map');
+
+    // Once cleared (DELETE -> hasVoiceDirections: false), returns to robot_face immediately
+    expect(
+      resolveRobotDisplayMode({
+        hasAuthOverlay: false,
+        hasPlannedPath: false,
+        guidance: null,
+        selectedStepType: null,
+        robotStatus: 'IDLE',
+        hasVoiceDirections: false,
+        activeVoice: SAMPLE_VOICE,
+        manualMapPreference: false,
+      }),
+    ).toBe('robot_face');
+
+    // Yields to auth overlay, SOS return steps, and active job INTERACT steps
+    expect(
+      resolveRobotDisplayMode({
+        hasAuthOverlay: true,
+        hasPlannedPath: false,
+        guidance: null,
+        selectedStepType: null,
+        robotStatus: 'IDLE',
+        hasVoiceDirections: true,
+        activeVoice: SAMPLE_VOICE,
+        manualMapPreference: false,
+      }),
+    ).toBe('auth_overlay');
+
+    expect(
+      resolveRobotDisplayMode({
+        hasAuthOverlay: false,
+        hasPlannedPath: false,
+        guidance: null,
+        selectedStepType: 'INTERACT',
+        selectedStepCode: 'ANNOUNCE_RETURN_SOS',
+        robotStatus: 'BUSY',
+        hasVoiceDirections: true,
+        activeVoice: SAMPLE_VOICE,
+        manualMapPreference: false,
+      }),
+    ).toBe('idle_map');
+
+    expect(
+      resolveRobotDisplayMode({
+        hasAuthOverlay: false,
+        hasPlannedPath: false,
+        guidance: null,
+        selectedStepType: 'INTERACT',
+        activeJobId: 'job-interact-active',
+        robotStatus: 'BUSY',
+        hasVoiceDirections: true,
+        activeVoice: SAMPLE_VOICE,
+        manualMapPreference: false,
+      }),
+    ).toBe('robot_face');
+  });
 });

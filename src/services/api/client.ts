@@ -126,6 +126,10 @@ class ApiClient {
     this.activeTokenRefresh = null;
   }
 
+  public canAuthenticateDevice(): boolean {
+    return Boolean(this.token || this.pairedDevice?.secret || DEFAULT_DEVICE_SECRET);
+  }
+
   public async pairDevice(code: string, secret: string): Promise<void> {
     this.clearToken();
     this.robotId = null;

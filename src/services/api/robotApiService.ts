@@ -33,11 +33,14 @@ import {
   FaceVerifyRequest,
   FaceVerifyResponse,
   DeviceMediaSessionEvent,
+  VoiceDirectionsQuery,
 } from './types';
 import { isValidUuid, normalizeFaceJpegBase64 } from './faceValidation';
-import { getServerNowMs } from './serverClock';
+import { getServerNowMs, recordServerTimeFromHeaders } from './serverClock';
+import { normalizeVoiceDirectionsPayload, type VoiceWalkingDirections } from './voiceDirections';
 
 export { isValidUuid, normalizeFaceJpegBase64 };
+export type VoiceDirectionsEndpointStatus = 'idle' | 'ok' | 'empty' | 'not_found' | 'error';
 
 export function parseSseMediaEventsChunk(buffer: string): {
   events: DeviceMediaSessionEvent[];
@@ -83,6 +86,15 @@ function roundCoordMeters(value: number): number {
 
 class RobotApiService {
   private faceVerifyInFlight = new Set<string>();
+  private lastVoiceDirectionsStatus: VoiceDirectionsEndpointStatus = 'idle';
+
+  public getLastVoiceDirectionsEndpointStatus(): VoiceDirectionsEndpointStatus {
+    return this.lastVoiceDirectionsStatus;
+  }
+
+  public resetVoiceDirectionsStatus(): void {
+    this.lastVoiceDirectionsStatus = 'idle';
+  }
 
   /**
    * 1. Ping test to check server reachability
@@ -667,6 +679,166 @@ class RobotApiService {
       method: 'POST',
       body: envelope,
     });
+  }
+
+  /**
+   * 9b. Tính toán tuyến chỉ đường đi bộ từ vị trí robot đứng yên:
+   * POST /api/v1/pi/voice/interactions/{interactionId}/directions
+   */
+  public async requestVoiceDirections(
+    interactionId: string,
+    query: VoiceDirectionsQuery,
+  ): Promise<VoiceWalkingDirections | null> {
+    const id = interactionId.trim();
+    const trimmedQuestion = query.question?.trim();
+    const hasTarget = Boolean(
+      trimmedQuestion || query.roomId?.trim() || query.endpointId?.trim(),
+    );
+    if (!id || !hasTarget) return null;
+    const body: VoiceDirectionsQuery =
+      trimmedQuestion !== undefined
+        ? { ...query, question: trimmedQuestion }
+        : { ...query };
+    if (!body.question) {
+      delete body.question;
+    }
+    const raw = await apiClient.request<unknown>(
+      `/api/v1/pi/voice/interactions/${encodeURIComponent(id)}/directions`,
+      {
+        method: 'POST',
+        body,
+      },
+    );
+    return normalizeVoiceDirectionsPayload(raw, id);
+  }
+
+  /**
+   * 9c. Lấy tuyến chỉ đường đi bộ đang hiển thị trên robot:
+   * GET /api/v1/pi/voice/directions/current
+   */
+  public async getCurrentVoiceDirections(options?: {
+    signal?: AbortSignal;
+    throwOnError?: boolean;
+  }): Promise<VoiceWalkingDirections | null> {
+    const path = '/api/v1/pi/voice/directions/current';
+    const executeFetch = async (token: string) =>
+      fetch(`${apiClient.getBaseUrl()}${path}`, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${token}`,
+          'X-Request-ID': generateUuid(),
+        },
+        signal: options?.signal,
+      });
+
+    try {
+      if (!apiClient.canAuthenticateDevice()) {
+        this.lastVoiceDirectionsStatus = 'idle';
+        return null;
+      }
+
+      const token = await apiClient.ensureDeviceToken(undefined, undefined, options?.signal);
+      if (!token) {
+        this.lastVoiceDirectionsStatus = 'error';
+        if (options?.throwOnError) throw new Error('Device token unavailable');
+        return null;
+      }
+
+      let res = await executeFetch(token);
+      recordServerTimeFromHeaders(res.headers);
+
+      if (res.status === 401) {
+        apiClient.clearToken();
+        const freshToken = await apiClient.ensureDeviceToken(undefined, undefined, options?.signal);
+        if (!freshToken) {
+          this.lastVoiceDirectionsStatus = 'error';
+          if (options?.throwOnError) throw new Error('Device token refresh failed');
+          return null;
+        }
+        res = await executeFetch(freshToken);
+        recordServerTimeFromHeaders(res.headers);
+      }
+
+      if (res.status === 204) {
+        this.lastVoiceDirectionsStatus = 'empty';
+        return null;
+      }
+      if (res.status === 404) {
+        this.lastVoiceDirectionsStatus = 'not_found';
+        return null;
+      }
+      if (!res.ok) {
+        this.lastVoiceDirectionsStatus = 'error';
+        if (options?.throwOnError) {
+          throw new Error(`HTTP ${res.status} on ${path}`);
+        }
+        return null;
+      }
+
+      const text = await res.text();
+      if (!text.trim()) {
+        this.lastVoiceDirectionsStatus = 'empty';
+        return null;
+      }
+      const parsed = JSON.parse(text) as unknown;
+      const normalized = normalizeVoiceDirectionsPayload(parsed);
+      this.lastVoiceDirectionsStatus = normalized ? 'ok' : 'empty';
+      return normalized;
+    } catch (err) {
+      if (options?.signal?.aborted) {
+        if (options?.throwOnError) throw err;
+        return null;
+      }
+      this.lastVoiceDirectionsStatus = 'error';
+      if (options?.throwOnError) throw err;
+      return null;
+    }
+  }
+
+  /**
+   * 9d. Xóa tuyến chỉ đường khi đổi yêu cầu hoặc kết thúc:
+   * DELETE /api/v1/pi/voice/interactions/{interactionId}/directions
+   */
+  public async clearVoiceDirections(interactionId: string): Promise<boolean> {
+    const id = interactionId.trim();
+    if (!id) return false;
+    if (!apiClient.canAuthenticateDevice()) return false;
+    const path = `/api/v1/pi/voice/interactions/${encodeURIComponent(id)}/directions`;
+    const executeDelete = async (token: string) =>
+      fetch(`${apiClient.getBaseUrl()}${path}`, {
+        method: 'DELETE',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${token}`,
+          'X-Request-ID': generateUuid(),
+        },
+      });
+
+    try {
+      const token = await apiClient.ensureDeviceToken();
+      if (!token) return false;
+      let res = await executeDelete(token);
+      recordServerTimeFromHeaders(res.headers);
+
+      if (res.status === 401) {
+        apiClient.clearToken();
+        const freshToken = await apiClient.ensureDeviceToken();
+        if (!freshToken) return false;
+        res = await executeDelete(freshToken);
+        recordServerTimeFromHeaders(res.headers);
+      }
+
+      if (res.ok || res.status === 204 || res.status === 404) {
+        if (this.lastVoiceDirectionsStatus === 'ok') {
+          this.lastVoiceDirectionsStatus = 'empty';
+        }
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
   }
 
   /**

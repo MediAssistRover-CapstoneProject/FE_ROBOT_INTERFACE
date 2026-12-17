@@ -13,6 +13,7 @@ vi.mock('expo-constants', () => ({
 import { apiClient, parseDeviceJwtClaims } from '../src/services/api/client';
 import { createPiEnvelope } from '../src/services/api/envelope';
 import { parseSseMediaEventsChunk, robotApiService } from '../src/services/api/robotApiService';
+import { normalizeVoiceDirectionsPayload } from '../src/services/api/voiceDirections';
 import { getServerClockOffsetMs, resetServerClock } from '../src/services/api/serverClock';
 import {
   AUTH_REJECTION_FLASH_MS,
@@ -1835,8 +1836,336 @@ describe('robot battery normalization, paginated ACTIVE map lookup, and UI contr
 
     expect(qrSrc).toContain('EXPIRED_DISMISS_MS');
     expect(qrSrc).toContain("'expired'");
-    expect(hubSrc).toContain("if (reasonOrSession === 'expired')");
+    expect(hubSrc).toContain('if (reasonOrSession === \'expired\')');
     expect(hubSrc).toContain('setManualMapInIdle(true)');
     expect(hubSrc).toContain("refreshSnapshotNow('auth_expired_return_to_map')");
+  });
+});
+
+describe('voice walking directions APIs & payload normalization', () => {
+  const originalFetch = global.fetch;
+
+  beforeEach(() => {
+    apiClient.setBaseUrl('http://localhost:8080');
+    apiClient.setToken('test-token-mar', 'ROBOT_MAR_01');
+    robotApiService.resetVoiceDirectionsStatus();
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    apiClient.clearToken();
+    robotApiService.resetVoiceDirectionsStatus();
+    resetServerClock();
+    vi.restoreAllMocks();
+  });
+
+  it('normalizes full route JSON, legacy Answer JSON, unrecognized/expired payloads, and empty objects', () => {
+    const nowMs = Date.parse('2026-12-15T10:00:00.000Z');
+    const full = normalizeVoiceDirectionsPayload(
+      {
+        interactionId: 'int-1',
+        mapId: 'map-1',
+        endpointId: 'ep-lab',
+        endpointCode: 'P_XET_NGHIEM',
+        roomId: 'room-lab',
+        destinationLabel: 'Phòng Xét Nghiệm',
+        answer: 'Bạn đi thẳng 5 mét rồi rẽ trái.',
+        staffName: 'BS. Lan',
+        points: [
+          { xM: 0, yM: 0 },
+          { xM: 5, yM: 0 },
+          { xM: 5, yM: 2 },
+        ],
+        steps: [
+          { direction: 'STRAIGHT', text: 'Đi thẳng theo hành lang chính', distanceM: 5 },
+          { direction: 'LEFT', text: 'Rẽ trái vào Phòng Xét Nghiệm', distanceCm: 200 },
+        ],
+        updatedAt: '2026-12-15T09:59:55.000Z',
+        expiresAt: '2026-12-15T10:05:00.000Z',
+      },
+      null,
+      nowMs,
+    );
+    expect(full).not.toBeNull();
+    expect(full?.interactionId).toBe('int-1');
+    expect(full?.mapId).toBe('map-1');
+    expect(full?.endpointId).toBe('ep-lab');
+    expect(full?.destinationLabel).toBe('Phòng Xét Nghiệm');
+    expect(full?.pathPoints).toHaveLength(3);
+    expect(full?.totalDistanceM).toBe(7);
+    expect(full?.steps).toEqual([
+      { stepIndex: 0, direction: 'STRAIGHT', text: 'Đi thẳng theo hành lang chính', distanceM: 5 },
+      { stepIndex: 1, direction: 'LEFT', text: 'Rẽ trái vào Phòng Xét Nghiệm', distanceM: 2 },
+    ]);
+
+    const legacy = normalizeVoiceDirectionsPayload(
+      {
+        recognized: true,
+        code: 'OK',
+        answer: 'Nhà thuốc nằm ở tầng 1.',
+        checkedAt: '2026-12-15T09:59:58.000Z',
+        endpointId: 'ep-pharm',
+        destinationLabel: 'Quầy Thuốc',
+      },
+      'fallback-int',
+      nowMs,
+    );
+    expect(legacy).not.toBeNull();
+    expect(legacy?.interactionId).toBe('fallback-int');
+    expect(legacy?.endpointId).toBe('ep-pharm');
+    expect(legacy?.pathPoints).toBeNull();
+    expect(legacy?.steps).toEqual([]);
+    expect(legacy?.spokenAnswer).toBe('Nhà thuốc nằm ở tầng 1.');
+
+    expect(
+      normalizeVoiceDirectionsPayload(
+        { recognized: false, destinationLabel: 'Phòng 1', answer: 'Không rõ' },
+        null,
+        nowMs,
+      ),
+    ).toBeNull();
+
+    expect(
+      normalizeVoiceDirectionsPayload(
+        {
+          endpointId: 'ep-1',
+          destinationLabel: 'Phòng 1',
+          expiresAt: '2026-12-15T09:59:00.000Z',
+        },
+        null,
+        nowMs,
+      ),
+    ).toBeNull();
+
+    expect(normalizeVoiceDirectionsPayload({}, null, nowMs)).toBeNull();
+  });
+
+  it('normalizes exact BE_MAR VoiceDirectionsService Answer payloads (FOUND, AT_DESTINATION, error statuses)', () => {
+    const nowMs = Date.parse('2026-12-15T10:00:00.000Z');
+    const found = normalizeVoiceDirectionsPayload(
+      {
+        status: 'FOUND',
+        endpointId: '75f1ea74-744f-45e1-bf16-cc1b9c95cb20',
+        destination: 'Phòng xét nghiệm',
+        totalDistanceCm: 850,
+        steps: [
+          { direction: 'STRAIGHT', distanceCm: 300, turnDegrees: 0 },
+          { direction: 'LEFT', distanceCm: 200, turnDegrees: 90 },
+          { direction: 'RIGHT', distanceCm: 350, turnDegrees: 45 },
+        ],
+      },
+      'int-be-1',
+      nowMs,
+    );
+    expect(found).not.toBeNull();
+    expect(found?.interactionId).toBe('int-be-1');
+    expect(found?.endpointId).toBe('75f1ea74-744f-45e1-bf16-cc1b9c95cb20');
+    expect(found?.destinationLabel).toBe('Phòng xét nghiệm');
+    expect(found?.totalDistanceM).toBe(8.5);
+    expect(found?.steps).toEqual([
+      {
+        stepIndex: 0,
+        direction: 'STRAIGHT',
+        text: 'Đi thẳng khoảng 300 cm',
+        distanceM: 3,
+      },
+      {
+        stepIndex: 1,
+        direction: 'LEFT',
+        text: 'Rẽ trái, đi tiếp khoảng 200 cm',
+        distanceM: 2,
+      },
+      {
+        stepIndex: 2,
+        direction: 'RIGHT',
+        text: 'Rẽ phải khoảng 45 độ, đi tiếp khoảng 350 cm',
+        distanceM: 3.5,
+      },
+    ]);
+
+    const arrived = normalizeVoiceDirectionsPayload(
+      {
+        status: 'AT_DESTINATION',
+        endpointId: '75f1ea74-744f-45e1-bf16-cc1b9c95cb20',
+        destination: 'Phòng xét nghiệm',
+        totalDistanceCm: 0,
+        steps: [],
+      },
+      'int-be-1',
+      nowMs,
+    );
+    expect(arrived?.destinationLabel).toBe('Phòng xét nghiệm');
+    expect(arrived?.spokenAnswer).toBe('Bạn đang ở ngay Phòng xét nghiệm rồi ạ.');
+    expect(arrived?.totalDistanceM).toBe(0);
+    expect(arrived?.steps).toEqual([]);
+
+    for (const errStatus of ['NO_PATH', 'NOT_LOCALIZED', 'MAP_CHANGED', 'ORIGIN_BLOCKED', 'NOT_READY']) {
+      expect(
+        normalizeVoiceDirectionsPayload(
+          { status: errStatus, endpointId: null, destination: null, totalDistanceCm: 0, steps: [] },
+          'int-be-1',
+          nowMs,
+        ),
+      ).toBeNull();
+    }
+  });
+
+  it('calls POST /api/v1/pi/voice/interactions/{id}/directions and normalizes the response', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      expect(url).toBe('http://localhost:8080/api/v1/pi/voice/interactions/int-99/directions');
+      expect(init?.method).toBe('POST');
+      const headers = init?.headers as Record<string, string>;
+      expect(headers.Authorization).toBe('Bearer test-token-mar');
+      expect(JSON.parse(String(init?.body))).toEqual({
+        question: 'Đường tới phòng cấp cứu?',
+        mapId: 'map-1',
+      });
+      return jsonResponse({
+        recognized: true,
+        endpointId: 'ep-er',
+        destinationLabel: 'Phòng Cấp Cứu',
+        answer: 'Đi thẳng 3m rồi rẽ phải.',
+        points: [
+          [0, 0],
+          [3, 0],
+          [3, -1],
+        ],
+        steps: ['Đi thẳng 3m', 'Rẽ phải vào phòng cấp cứu'],
+      });
+    });
+    global.fetch = fetchMock;
+
+    const result = await robotApiService.requestVoiceDirections('int-99', {
+      question: 'Đường tới phòng cấp cứu?',
+      mapId: 'map-1',
+    });
+
+    expect(result?.interactionId).toBe('int-99');
+    expect(result?.destinationLabel).toBe('Phòng Cấp Cứu');
+    expect(result?.pathPoints).toHaveLength(3);
+    expect(result?.steps.map((s) => s.direction)).toEqual(['STRAIGHT', 'RIGHT']);
+  });
+
+  it('handles GET /api/v1/pi/voice/directions/current across 200, 204, 404, and 401 refresh', async () => {
+    let phase: '200' | '204' | '404' | '401_then_200' = '200';
+    let currentCalls = 0;
+
+    global.fetch = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url === 'http://localhost:8080/api/v1/pi/auth/token') {
+        return jsonResponse({
+          accessToken: 'fresh-token-mar',
+          tokenType: 'Bearer',
+          robotId: 'ROBOT_MAR_01',
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        });
+      }
+      expect(url).toBe('http://localhost:8080/api/v1/pi/voice/directions/current');
+      currentCalls += 1;
+      if (phase === '200') {
+        return jsonResponse({
+          interactionId: 'int-cur-1',
+          endpointId: 'ep-1',
+          destinationLabel: 'Lễ Tân',
+          points: [
+            { xM: 1, yM: 1 },
+            { xM: 4, yM: 1 },
+          ],
+        });
+      }
+      if (phase === '204') {
+        return new Response(null, { status: 204 });
+      }
+      if (phase === '404') {
+        return jsonResponse({ status: 404, error: 'RESOURCE_NOT_FOUND' }, 404);
+      }
+      const authHeader = (init?.headers as Record<string, string>)?.Authorization;
+      if (authHeader === 'Bearer test-token-mar') {
+        return jsonResponse({ message: 'Expired' }, 401);
+      }
+      expect(authHeader).toBe('Bearer fresh-token-mar');
+      return jsonResponse({
+        interactionId: 'int-cur-2',
+        endpointId: 'ep-2',
+        destinationLabel: 'Nhà Thuốc',
+      });
+    });
+
+    const okRes = await robotApiService.getCurrentVoiceDirections();
+    expect(okRes?.destinationLabel).toBe('Lễ Tân');
+    expect(robotApiService.getLastVoiceDirectionsEndpointStatus()).toBe('ok');
+
+    phase = '204';
+    expect(await robotApiService.getCurrentVoiceDirections()).toBeNull();
+    expect(robotApiService.getLastVoiceDirectionsEndpointStatus()).toBe('empty');
+
+    phase = '404';
+    expect(await robotApiService.getCurrentVoiceDirections()).toBeNull();
+    expect(robotApiService.getLastVoiceDirectionsEndpointStatus()).toBe('not_found');
+
+    phase = '401_then_200';
+    currentCalls = 0;
+    const retryRes = await robotApiService.getCurrentVoiceDirections();
+    expect(currentCalls).toBe(2);
+    expect(retryRes?.destinationLabel).toBe('Nhà Thuốc');
+    expect(robotApiService.getLastVoiceDirectionsEndpointStatus()).toBe('ok');
+  });
+
+  it('calls DELETE /api/v1/pi/voice/interactions/{id}/directions across 204 and 404', async () => {
+    let deleteStatus = 204;
+    global.fetch = vi.fn<typeof fetch>(async (input, init) => {
+      expect(String(input)).toBe('http://localhost:8080/api/v1/pi/voice/interactions/int-del-1/directions');
+      expect(init?.method).toBe('DELETE');
+      return new Response(null, { status: deleteStatus });
+    });
+
+    expect(await robotApiService.clearVoiceDirections('int-del-1')).toBe(true);
+    deleteStatus = 404;
+    expect(await robotApiService.clearVoiceDirections('int-del-1')).toBe(true);
+  });
+
+  it('supports BE_MAR Query without question and skips current/clear when device cannot authenticate', async () => {
+    const assetHash = 'a'.repeat(64);
+    const postFetch = vi.fn<typeof fetch>(async (_input, init) => {
+      const sent = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect('question' in sent).toBe(false);
+      expect(sent).toEqual({
+        navigationSessionId: 'nav-1',
+        mapId: 'map-1',
+        mapAssetHash: assetHash,
+        initializationRevision: 1,
+        roomId: 'room-1',
+      });
+      return jsonResponse({
+        status: 'FOUND',
+        endpointId: 'ep-room-1',
+        destination: 'Phòng khám 1',
+        totalDistanceCm: 450,
+        steps: [{ direction: 'STRAIGHT', distanceCm: 450, turnDegrees: 0 }],
+      });
+    });
+    global.fetch = postFetch;
+
+    const routed = await robotApiService.requestVoiceDirections('int-be-query', {
+      navigationSessionId: 'nav-1',
+      mapId: 'map-1',
+      mapAssetHash: assetHash,
+      initializationRevision: 1,
+      roomId: 'room-1',
+    });
+    expect(routed?.destinationLabel).toBe('Phòng khám 1');
+    expect(routed?.totalDistanceM).toBe(4.5);
+
+    const idleFetch = vi.fn<typeof fetch>();
+    global.fetch = idleFetch;
+    const authSpy = vi.spyOn(apiClient, 'canAuthenticateDevice').mockReturnValue(false);
+
+    expect(await robotApiService.getCurrentVoiceDirections()).toBeNull();
+    expect(robotApiService.getLastVoiceDirectionsEndpointStatus()).toBe('idle');
+    expect(await robotApiService.clearVoiceDirections('int-1')).toBe(false);
+    expect(idleFetch).not.toHaveBeenCalled();
+
+    authSpy.mockRestore();
   });
 });

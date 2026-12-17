@@ -42,11 +42,12 @@ import {
   MapRobotPose,
   MapPlanPoint,
 } from '../../components/map/BackendHospitalMap';
-import { apiClient, robotApiService } from '../../services/api';
+import { apiClient, robotApiService, type VoiceWalkingDirections } from '../../services/api';
 import { getServerNowMs } from '../../services/api/serverClock';
 import { resolveSosLocationFromRuntime } from '../emergency/sosPoseValidation';
 import {
   computeGuidance,
+  formatDistance,
   guidanceSymbol,
   NavigationGuidanceResult,
 } from '../navigation/navigationGuidance';
@@ -184,6 +185,13 @@ export function PatientHubScreen({ route, navigation }: Props) {
   const [sosNoticeBanner, setSosNoticeBanner] = useState<string | null>(null);
   const lastSosReturnAtRef = useRef<number | null>(null);
   const wasNavigatingRef = useRef<boolean>(false);
+
+  // 3c. Tuyến chỉ đường đi bộ tại chỗ (GET /api/v1/pi/voice/directions/current)
+  const [voiceDirections, setVoiceDirections] = useState<VoiceWalkingDirections | null>(null);
+  const voiceDirectionsRef = useRef<VoiceWalkingDirections | null>(null);
+  voiceDirectionsRef.current = voiceDirections;
+  const [dismissedVoiceRouteKey, setDismissedVoiceRouteKey] = useState<string | null>(null);
+  const clearingVoiceDirectionsRef = useRef<boolean>(false);
 
   // Khi quay về từ màn hình SOS (nhất là lúc hết chuông chưa ai nghe máy), mở thẳng giao diện bản đồ & hiện thông báo
   useEffect(() => {
@@ -1203,6 +1211,228 @@ export function PatientHubScreen({ route, navigation }: Props) {
     return () => clearTimeout(timer);
   }, [activeVoice, isNavigationActive, isAppActive, isFocused]);
 
+  // Xóa chỉ dẫn tại chỗ nếu robot bắt đầu chạy dẫn đường thật (MOVE / Nav2)
+  useEffect(() => {
+    if (isNavigationActive && voiceDirectionsRef.current !== null) {
+      voiceDirectionsRef.current = null;
+      setVoiceDirections(null);
+      setDismissedVoiceRouteKey(null);
+    }
+  }, [isNavigationActive]);
+
+  // Đồng bộ tuyến chỉ đường đi bộ tại chỗ qua GET /api/v1/pi/voice/directions/current
+  useEffect(() => {
+    if (
+      !connectionReady ||
+      !isMapLoaded ||
+      !isFocused ||
+      !isAppActive ||
+      isNavigationActive ||
+      activeAuthOverlay !== null
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let controller: AbortController | null = null;
+    let failures = 0;
+
+    const pollDirections = async () => {
+      if (cancelled) return;
+      const started = Date.now();
+      controller = new AbortController();
+      const deadline = setTimeout(() => controller?.abort(), 2_500);
+      try {
+        const next = await robotApiService.getCurrentVoiceDirections({
+          signal: controller.signal,
+          throwOnError: true,
+        });
+        if (cancelled || !mountedRef.current) return;
+        const prev = voiceDirectionsRef.current;
+        const unchanged =
+          prev === next ||
+          (prev !== null &&
+            next !== null &&
+            prev.routeKey === next.routeKey &&
+            JSON.stringify(prev) === JSON.stringify(next));
+        if (!unchanged) {
+          if (!next || next.routeKey !== prev?.routeKey) {
+            setDismissedVoiceRouteKey(null);
+          }
+          voiceDirectionsRef.current = next;
+          setVoiceDirections(next);
+        }
+        failures = 0;
+      } catch {
+        failures += 1;
+      } finally {
+        clearTimeout(deadline);
+      }
+      if (cancelled) return;
+
+      const endpointStatus = robotApiService.getLastVoiceDirectionsEndpointStatus();
+      const cadence =
+        endpointStatus === 'not_found'
+          ? 15_000
+          : failures > 0
+            ? Math.min(6_000, 600 * 2 ** Math.min(failures, 3))
+            : activeVoiceRef.current !== null || voiceDirectionsRef.current !== null
+              ? 750
+              : 3_000;
+      timer = setTimeout(() => {
+        void pollDirections();
+      }, Math.max(50, cadence - (Date.now() - started)));
+    };
+
+    void pollDirections();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      controller?.abort();
+    };
+  }, [activeAuthOverlay, connectionReady, isAppActive, isFocused, isMapLoaded, isNavigationActive]);
+
+  useEffect(() => {
+    if (!voiceDirections?.expiresAt || isNavigationActive || !isAppActive || !isFocused) return;
+    const now = getServerNowMs();
+    const expires = Date.parse(voiceDirections.expiresAt);
+    if (!Number.isFinite(expires) || expires <= now) {
+      setFaceClockNowMs(now);
+      return;
+    }
+    const timer = setTimeout(() => setFaceClockNowMs(getServerNowMs()), expires - now + 1);
+    return () => clearTimeout(timer);
+  }, [isAppActive, isFocused, isNavigationActive, voiceDirections?.expiresAt]);
+
+  const activeVoiceDirections = useMemo(() => {
+    if (!voiceDirections) return null;
+    if (dismissedVoiceRouteKey && voiceDirections.routeKey === dismissedVoiceRouteKey) {
+      return null;
+    }
+    if (voiceDirections.expiresAt) {
+      const expMs = Date.parse(voiceDirections.expiresAt);
+      if (Number.isFinite(expMs) && expMs <= faceClockNowMs) {
+        return null;
+      }
+    }
+    return voiceDirections;
+  }, [dismissedVoiceRouteKey, faceClockNowMs, voiceDirections]);
+
+  useEffect(() => {
+    const targetMapId = activeVoiceDirections?.mapId;
+    if (
+      !targetMapId ||
+      !isMapLoaded ||
+      !isFocused ||
+      !isAppActive ||
+      isNavigationActive ||
+      targetMapId.toLowerCase() === activeMap.mapId.toLowerCase()
+    ) {
+      return;
+    }
+    const now = Date.now();
+    const recentlyAttemptedSame =
+      mapReloadAttemptRef.current &&
+      mapReloadAttemptRef.current.mapId === targetMapId &&
+      now - mapReloadAttemptRef.current.at < 15_000;
+    if (mapReloadInFlightRef.current || recentlyAttemptedSame) {
+      return;
+    }
+    mapReloadInFlightRef.current = true;
+    mapReloadAttemptRef.current = { mapId: targetMapId, at: now };
+    void robotMapService
+      .loadMapPackage(targetMapId)
+      .then((pkg) => {
+        if (!mountedRef.current || pkg.activeMap.mapId.toLowerCase() !== targetMapId.toLowerCase()) {
+          return;
+        }
+        applyMapPackageToState(pkg);
+      })
+      .catch(() => {})
+      .finally(() => {
+        mapReloadInFlightRef.current = false;
+      });
+  }, [
+    activeMap.mapId,
+    activeVoiceDirections?.mapId,
+    applyMapPackageToState,
+    isAppActive,
+    isFocused,
+    isMapLoaded,
+    isNavigationActive,
+  ]);
+
+  const voiceDirectionsMatchesMap =
+    !activeVoiceDirections?.mapId ||
+    activeVoiceDirections.mapId.toLowerCase() === activeMap.mapId.toLowerCase();
+
+  const voiceDestinationEndpoint = useMemo(() => {
+    if (!activeVoiceDirections) return undefined;
+    const epId = activeVoiceDirections.endpointId?.toLowerCase();
+    const epCode = activeVoiceDirections.endpointCode?.toLowerCase();
+    const destLabel = activeVoiceDirections.destinationLabel.toLowerCase();
+    return mapEndpoints.find(
+      (ep) =>
+        (epId &&
+          ((ep.endpointId || '').toLowerCase() === epId ||
+            (ep.endpointCode || '').toLowerCase() === epId)) ||
+        (epCode && (ep.endpointCode || '').toLowerCase() === epCode) ||
+        (ep.endpointName || '').toLowerCase() === destLabel,
+    );
+  }, [activeVoiceDirections, mapEndpoints]);
+
+  const voicePlannedPath: MapPlanPoint[] | null = useMemo(() => {
+    if (
+      !activeVoiceDirections ||
+      !voiceDirectionsMatchesMap ||
+      !activeVoiceDirections.pathPoints ||
+      activeVoiceDirections.pathPoints.length < 2
+    ) {
+      return null;
+    }
+    return activeVoiceDirections.pathPoints;
+  }, [activeVoiceDirections, voiceDirectionsMatchesMap]);
+
+  const voiceGuidance: NavigationGuidanceResult | null = useMemo(() => {
+    if (!activeVoiceDirections || !voiceDirectionsMatchesMap) {
+      return null;
+    }
+    const firstStep = activeVoiceDirections.steps[0];
+    if (firstStep) {
+      const distSuffix =
+        activeVoiceDirections.totalDistanceM !== null
+          ? ` · ~${formatDistance(Math.round(activeVoiceDirections.totalDistanceM * 100), true)}`
+          : '';
+      return {
+        state: 'TRACKING',
+        direction: firstStep.direction === 'ARRIVED' ? 'STRAIGHT' : firstStep.direction,
+        primaryText: firstStep.text,
+        secondaryText: `${activeVoiceDirections.destinationLabel}${distSuffix}`,
+        speechText: activeVoiceDirections.spokenAnswer ?? undefined,
+      };
+    }
+    if (voicePlannedPath) {
+      return computeGuidance({
+        planPoints: voicePlannedPath,
+        robotPose,
+        destinationName: activeVoiceDirections.destinationLabel,
+        speedMps: 0.8,
+        preferCm: false,
+      });
+    }
+    if (activeVoiceDirections.spokenAnswer) {
+      return {
+        state: 'TRACKING',
+        direction: 'STRAIGHT',
+        primaryText: activeVoiceDirections.destinationLabel,
+        secondaryText: 'Hướng dẫn chỉ đường tại chỗ',
+        speechText: activeVoiceDirections.spokenAnswer,
+      };
+    }
+    return null;
+  }, [activeVoiceDirections, robotPose, voiceDirectionsMatchesMap, voicePlannedPath]);
+
   const displayMode = resolveRobotDisplayMode({
     hasAuthOverlay: activeAuthOverlay !== null,
     hasPlannedPath: Boolean(plannedPath),
@@ -1213,12 +1443,31 @@ export function PatientHubScreen({ route, navigation }: Props) {
     selectedJobStepId,
     robotStatus,
     hasArrivedAtDestination,
+    hasVoiceDirections: Boolean(activeVoiceDirections),
     activeVoice,
     manualMapPreference: manualMapInIdle,
   });
 
   const faceExpression = resolveRobotFaceExpression(activeVoice, faceClockNowMs);
   const openMapFromFace = useCallback(() => setManualMapInIdle(true), []);
+
+  const handleCloseVoiceDirections = useCallback(() => {
+    const current = activeVoiceDirections;
+    if (current) {
+      setDismissedVoiceRouteKey(current.routeKey);
+    }
+    setManualMapInIdle(false);
+    const targetInteractionId =
+      current?.interactionId ?? activeVoiceRef.current?.voiceInteractionId ?? null;
+    voiceDirectionsRef.current = null;
+    setVoiceDirections(null);
+    if (targetInteractionId && !clearingVoiceDirectionsRef.current) {
+      clearingVoiceDirectionsRef.current = true;
+      void robotApiService.clearVoiceDirections(targetInteractionId).finally(() => {
+        clearingVoiceDirectionsRef.current = false;
+      });
+    }
+  }, [activeVoiceDirections]);
 
   // Nút SOS hình tròn nổi (kéo thả tự do trên màn hình)
   const handleEmergencySos = useCallback(() => {
@@ -1332,13 +1581,29 @@ export function PatientHubScreen({ route, navigation }: Props) {
             zones={zones}
             presentation={presentationDoc}
             token={authToken}
-            selectedEndpointId={hasActiveRoute ? planEndpointId : null}
+            selectedEndpointId={
+              hasActiveRoute
+                ? planEndpointId
+                : voiceDirectionsMatchesMap
+                  ? activeVoiceDirections?.endpointId ??
+                    voiceDestinationEndpoint?.endpointId ??
+                    activeVoiceDirections?.endpointCode ??
+                    null
+                  : null
+            }
+            highlightedRoomKey={
+              !hasActiveRoute && activeVoiceDirections && voiceDirectionsMatchesMap
+                ? activeVoiceDirections.roomId ??
+                  activeVoiceDirections.endpointCode ??
+                  activeVoiceDirections.destinationLabel
+                : null
+            }
             robotBatteryPercent={robotBatteryPercent}
             robotPose={robotPose}
             isPoseLive={isPoseLive}
             poseEpoch={poseEpoch}
-            plannedPath={plannedPath}
-            guidance={guidance}
+            plannedPath={hasActiveRoute ? plannedPath : voicePlannedPath}
+            guidance={hasActiveRoute ? guidance : voiceGuidance}
           />
         </View>
       </View>
@@ -1378,7 +1643,13 @@ export function PatientHubScreen({ route, navigation }: Props) {
               <View style={styles.cardHeaderTitleRow}>
                 <View style={styles.sectionIconSquare}>
                   <Ionicons
-                    name={hasActiveRoute ? 'navigate' : 'business-outline'}
+                    name={
+                      hasActiveRoute
+                        ? 'navigate'
+                        : activeVoiceDirections
+                          ? 'walk-outline'
+                          : 'business-outline'
+                    }
                     size={15}
                     color={colors.textInverse}
                   />
@@ -1388,7 +1659,11 @@ export function PatientHubScreen({ route, navigation }: Props) {
                   style={styles.cardHeaderTitle}
                   numberOfLines={1}
                 >
-                  {hasActiveRoute ? 'DẪN ĐƯỜNG BỆNH VIỆN' : 'BẢN ĐỒ BỆNH VIỆN'}
+                  {hasActiveRoute
+                    ? 'DẪN ĐƯỜNG BỆNH VIỆN'
+                    : activeVoiceDirections
+                      ? 'CHỈ ĐƯỜNG TẠI CHỖ'
+                      : 'BẢN ĐỒ BỆNH VIỆN'}
                 </AppText>
               </View>
 
@@ -1415,19 +1690,35 @@ export function PatientHubScreen({ route, navigation }: Props) {
                   </AppText>
                 </View>
                 {!isNavigationActive ? (
-                  <Pressable
-                    onPress={() => setManualMapInIdle(false)}
-                    testID="idle-map-show-face-btn"
-                    accessibilityRole="button"
-                    accessibilityLabel="Quay lại giao diện khuôn mặt robot"
-                    style={({ pressed }) => [
-                      styles.faceToggleBtn,
-                      pressed && { opacity: 0.85 },
-                    ]}
-                  >
-                    <Ionicons name="happy-outline" size={14} color={colors.textInverse} />
-                    <AppText style={styles.faceToggleBtnText}>Mặt robot</AppText>
-                  </Pressable>
+                  activeVoiceDirections ? (
+                    <Pressable
+                      onPress={handleCloseVoiceDirections}
+                      testID="voice-directions-close-btn"
+                      accessibilityRole="button"
+                      accessibilityLabel="Đóng chỉ đường tại chỗ và quay lại mặt robot"
+                      style={({ pressed }) => [
+                        styles.faceToggleBtn,
+                        pressed && { opacity: 0.85 },
+                      ]}
+                    >
+                      <Ionicons name="close-circle-outline" size={14} color={colors.textInverse} />
+                      <AppText style={styles.faceToggleBtnText}>Đóng chỉ đường</AppText>
+                    </Pressable>
+                  ) : (
+                    <Pressable
+                      onPress={() => setManualMapInIdle(false)}
+                      testID="idle-map-show-face-btn"
+                      accessibilityRole="button"
+                      accessibilityLabel="Quay lại giao diện khuôn mặt robot"
+                      style={({ pressed }) => [
+                        styles.faceToggleBtn,
+                        pressed && { opacity: 0.85 },
+                      ]}
+                    >
+                      <Ionicons name="happy-outline" size={14} color={colors.textInverse} />
+                      <AppText style={styles.faceToggleBtnText}>Mặt robot</AppText>
+                    </Pressable>
+                  )
                 ) : null}
               </View>
             </View>
@@ -1497,6 +1788,76 @@ export function PatientHubScreen({ route, navigation }: Props) {
                     </View>
                   </View>
                 )}
+              </View>
+            ) : activeVoiceDirections ? (
+              <View style={styles.routeActiveBox} testID="voice-directions-panel">
+                <View style={styles.roomDetailBox}>
+                  {activeVoiceDirections.endpointCode ?? voiceDestinationEndpoint?.endpointCode ? (
+                    <View style={styles.roomCodePill}>
+                      <AppText style={styles.roomCodePillText}>
+                        {activeVoiceDirections.endpointCode ?? voiceDestinationEndpoint?.endpointCode}
+                      </AppText>
+                    </View>
+                  ) : null}
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <AppText style={styles.destMiniCaption}>
+                      ĐIỂM ĐẾN HƯỚNG DẪN
+                      {activeVoiceDirections.totalDistanceM !== null
+                        ? ` · ~${formatDistance(Math.round(activeVoiceDirections.totalDistanceM * 100), true)}`
+                        : ''}
+                    </AppText>
+                    <AppText variant="heading" style={styles.roomNameText} numberOfLines={2}>
+                      {activeVoiceDirections.destinationLabel}
+                    </AppText>
+                    {activeVoiceDirections.staffName ? (
+                      <AppText variant="caption" style={styles.voiceDirectionStaffMeta} numberOfLines={1}>
+                        Phụ trách: {activeVoiceDirections.staffName}
+                      </AppText>
+                    ) : null}
+                  </View>
+                </View>
+
+                {activeVoiceDirections.spokenAnswer ? (
+                  <View style={styles.guidancePreviewBox}>
+                    <View style={styles.voiceAnswerRow}>
+                      <Ionicons name="volume-high-outline" size={18} color="#0369A1" style={{ marginTop: 2 }} />
+                      <AppText style={styles.voiceAnswerText}>
+                        {activeVoiceDirections.spokenAnswer}
+                      </AppText>
+                    </View>
+                  </View>
+                ) : null}
+
+                {activeVoiceDirections.steps.length > 0 ? (
+                  <View style={styles.voiceStepsCard}>
+                    <AppText style={styles.voiceStepsTitle}>CÁC BƯỚC DI CHUYỂN</AppText>
+                    <View style={styles.voiceStepsList}>
+                      {activeVoiceDirections.steps.map((step, idx) => (
+                        <View
+                          key={`${step.stepIndex}-${idx}`}
+                          style={[
+                            styles.voiceStepRow,
+                            idx > 0 && styles.voiceStepRowBorder,
+                          ]}
+                        >
+                          <View style={styles.voiceStepBadge}>
+                            <AppText style={styles.voiceStepSymbol}>
+                              {step.direction === 'ARRIVED' ? '✓' : guidanceSymbol(step.direction)}
+                            </AppText>
+                          </View>
+                          <View style={{ flex: 1, gap: 2 }}>
+                            <AppText style={styles.voiceStepText}>{step.text}</AppText>
+                            {step.distanceM !== null ? (
+                              <AppText variant="caption" style={styles.voiceStepDistance}>
+                                Khoảng {formatDistance(Math.round(step.distanceM * 100), true)}
+                              </AppText>
+                            ) : null}
+                          </View>
+                        </View>
+                      ))}
+                    </View>
+                  </View>
+                ) : null}
               </View>
             ) : (
               <View style={styles.idleSidebarContent}>
@@ -1977,5 +2338,73 @@ const styles = StyleSheet.create({
     color: colors.textSecondary,
     fontSize: 13,
     lineHeight: 20,
+  },
+  voiceDirectionStaffMeta: {
+    color: colors.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  voiceAnswerRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.sm,
+  },
+  voiceAnswerText: {
+    flex: 1,
+    color: '#1E3A8A',
+    fontSize: 14,
+    fontWeight: '600',
+    lineHeight: 20,
+  },
+  voiceStepsCard: {
+    backgroundColor: '#F8FAFC',
+    borderColor: '#E2E8F0',
+    borderWidth: 1,
+    borderRadius: radii.md,
+    padding: spacing.md,
+    gap: spacing.sm,
+  },
+  voiceStepsTitle: {
+    color: colors.textMuted,
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
+  voiceStepsList: {
+    gap: spacing.xs,
+  },
+  voiceStepRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingVertical: spacing.xs + 2,
+  },
+  voiceStepRowBorder: {
+    borderTopWidth: 1,
+    borderTopColor: '#E2E8F0',
+  },
+  voiceStepBadge: {
+    width: 30,
+    height: 30,
+    borderRadius: radii.xs,
+    backgroundColor: '#E0F2FE',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  voiceStepSymbol: {
+    color: '#0369A1',
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  voiceStepText: {
+    color: colors.textPrimary,
+    fontSize: 13.5,
+    fontWeight: '600',
+    lineHeight: 19,
+  },
+  voiceStepDistance: {
+    color: colors.textSecondary,
+    fontSize: 11.5,
+    fontWeight: '600',
   },
 });

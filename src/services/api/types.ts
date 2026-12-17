@@ -450,3 +450,27 @@ export interface FaceVerifyResponse {
   verified: boolean;
   reason: FaceVerifyReason;
 }
+
+export type VoiceStaffIntent =
+  | 'LOCATION'
+  | 'NAVIGATE'
+  | 'EXISTENCE'
+  | 'DUTY'
+  | 'ROSTER'
+  | 'ROOM_ROSTER'
+  | 'COUNT'
+  | 'DIRECTORY_LIST'
+  | 'DUTY_POLICY';
+
+export interface VoiceDirectionsQuery {
+  navigationSessionId?: string;
+  mapId?: string;
+  mapAssetHash?: string;
+  initializationRevision?: number;
+  roomId?: string;
+  endpointId?: string;
+  question?: string;
+  staffName?: string;
+  staffIntent?: VoiceStaffIntent;
+  staffType?: 'STAFF' | 'DOCTOR';
+}
