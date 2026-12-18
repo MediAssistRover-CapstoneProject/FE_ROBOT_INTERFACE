@@ -42,7 +42,12 @@ import {
   MapRobotPose,
   MapPlanPoint,
 } from '../../components/map/BackendHospitalMap';
-import { apiClient, robotApiService, type VoiceWalkingDirections } from '../../services/api';
+import {
+  apiClient,
+  canRetainVoiceDirectionsOnEmpty,
+  robotApiService,
+  type VoiceWalkingDirections,
+} from '../../services/api';
 import { getServerNowMs } from '../../services/api/serverClock';
 import { resolveSosLocationFromRuntime } from '../emergency/sosPoseValidation';
 import {
@@ -191,6 +196,12 @@ export function PatientHubScreen({ route, navigation }: Props) {
   const voiceDirectionsRef = useRef<VoiceWalkingDirections | null>(null);
   voiceDirectionsRef.current = voiceDirections;
   const [dismissedVoiceRouteKey, setDismissedVoiceRouteKey] = useState<string | null>(null);
+  const dismissedVoiceRouteKeyRef = useRef<string | null>(null);
+  dismissedVoiceRouteKeyRef.current = dismissedVoiceRouteKey;
+  const [voiceDirectionsRetainedOnEmpty, setVoiceDirectionsRetainedOnEmpty] = useState<boolean>(false);
+  const voiceDirectionsRetainedRef = useRef<boolean>(false);
+  voiceDirectionsRetainedRef.current = voiceDirectionsRetainedOnEmpty;
+  const voiceDirectionsAnchorCommandIdRef = useRef<string | null>(null);
   const clearingVoiceDirectionsRef = useRef<boolean>(false);
 
   // Khi quay về từ màn hình SOS (nhất là lúc hết chuông chưa ai nghe máy), mở thẳng giao diện bản đồ & hiện thông báo
@@ -1214,6 +1225,9 @@ export function PatientHubScreen({ route, navigation }: Props) {
   // Xóa chỉ dẫn tại chỗ nếu robot bắt đầu chạy dẫn đường thật (MOVE / Nav2)
   useEffect(() => {
     if (isNavigationActive && voiceDirectionsRef.current !== null) {
+      voiceDirectionsRetainedRef.current = false;
+      setVoiceDirectionsRetainedOnEmpty(false);
+      voiceDirectionsAnchorCommandIdRef.current = null;
       voiceDirectionsRef.current = null;
       setVoiceDirections(null);
       setDismissedVoiceRouteKey(null);
@@ -1250,18 +1264,52 @@ export function PatientHubScreen({ route, navigation }: Props) {
         });
         if (cancelled || !mountedRef.current) return;
         const prev = voiceDirectionsRef.current;
-        const unchanged =
-          prev === next ||
-          (prev !== null &&
-            next !== null &&
-            prev.routeKey === next.routeKey &&
-            JSON.stringify(prev) === JSON.stringify(next));
-        if (!unchanged) {
-          if (!next || next.routeKey !== prev?.routeKey) {
+        if (next !== null) {
+          if (voiceDirectionsRetainedRef.current) {
+            voiceDirectionsRetainedRef.current = false;
+            setVoiceDirectionsRetainedOnEmpty(false);
+          }
+          if (next.routeKey !== prev?.routeKey) {
+            voiceDirectionsAnchorCommandIdRef.current =
+              activeVoiceRef.current?.latestCommandId ?? null;
             setDismissedVoiceRouteKey(null);
           }
-          voiceDirectionsRef.current = next;
-          setVoiceDirections(next);
+          const unchanged =
+            prev === next ||
+            (prev !== null &&
+              prev.routeKey === next.routeKey &&
+              JSON.stringify(prev) === JSON.stringify(next));
+          if (!unchanged) {
+            voiceDirectionsRef.current = next;
+            setVoiceDirections(next);
+          }
+        } else if (prev !== null) {
+          const shouldRetain = canRetainVoiceDirectionsOnEmpty({
+            route: prev,
+            activeVoice: activeVoiceRef.current,
+            anchorCommandId: voiceDirectionsAnchorCommandIdRef.current,
+            robotStatus: activeNavStepRef.current.robotStatus,
+            activeJobId: activeNavStepRef.current.activeJobId,
+            activeMapId: activeMapIdRef.current,
+            isNavigationActive: false,
+            dismissedRouteKey: dismissedVoiceRouteKeyRef.current,
+          });
+          if (shouldRetain) {
+            if (!voiceDirectionsRetainedRef.current) {
+              voiceDirectionsRetainedRef.current = true;
+              setVoiceDirectionsRetainedOnEmpty(true);
+            }
+          } else {
+            voiceDirectionsRetainedRef.current = false;
+            setVoiceDirectionsRetainedOnEmpty(false);
+            voiceDirectionsAnchorCommandIdRef.current = null;
+            setDismissedVoiceRouteKey(null);
+            voiceDirectionsRef.current = null;
+            setVoiceDirections(null);
+          }
+        } else if (voiceDirectionsRetainedRef.current) {
+          voiceDirectionsRetainedRef.current = false;
+          setVoiceDirectionsRetainedOnEmpty(false);
         }
         failures = 0;
       } catch {
@@ -1292,6 +1340,36 @@ export function PatientHubScreen({ route, navigation }: Props) {
       controller?.abort();
     };
   }, [activeAuthOverlay, connectionReady, isAppActive, isFocused, isMapLoaded, isNavigationActive]);
+
+  useEffect(() => {
+    if (!voiceDirectionsRetainedOnEmpty || !voiceDirections) return;
+    const stillValid = canRetainVoiceDirectionsOnEmpty({
+      route: voiceDirections,
+      activeVoice,
+      anchorCommandId: voiceDirectionsAnchorCommandIdRef.current,
+      robotStatus,
+      activeJobId,
+      activeMapId: activeMap.mapId,
+      isNavigationActive,
+      dismissedRouteKey: dismissedVoiceRouteKey,
+    });
+    if (!stillValid) {
+      voiceDirectionsRetainedRef.current = false;
+      setVoiceDirectionsRetainedOnEmpty(false);
+      voiceDirectionsAnchorCommandIdRef.current = null;
+      voiceDirectionsRef.current = null;
+      setVoiceDirections(null);
+    }
+  }, [
+    activeJobId,
+    activeMap.mapId,
+    activeVoice,
+    dismissedVoiceRouteKey,
+    isNavigationActive,
+    robotStatus,
+    voiceDirections,
+    voiceDirectionsRetainedOnEmpty,
+  ]);
 
   useEffect(() => {
     if (!voiceDirections?.expiresAt || isNavigationActive || !isAppActive || !isFocused) return;
@@ -1457,6 +1535,9 @@ export function PatientHubScreen({ route, navigation }: Props) {
       setDismissedVoiceRouteKey(current.routeKey);
     }
     setManualMapInIdle(false);
+    voiceDirectionsRetainedRef.current = false;
+    setVoiceDirectionsRetainedOnEmpty(false);
+    voiceDirectionsAnchorCommandIdRef.current = null;
     const targetInteractionId =
       current?.interactionId ?? activeVoiceRef.current?.voiceInteractionId ?? null;
     voiceDirectionsRef.current = null;

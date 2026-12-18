@@ -13,7 +13,10 @@ vi.mock('expo-constants', () => ({
 import { apiClient, parseDeviceJwtClaims } from '../src/services/api/client';
 import { createPiEnvelope } from '../src/services/api/envelope';
 import { parseSseMediaEventsChunk, robotApiService } from '../src/services/api/robotApiService';
-import { normalizeVoiceDirectionsPayload } from '../src/services/api/voiceDirections';
+import {
+  canRetainVoiceDirectionsOnEmpty,
+  normalizeVoiceDirectionsPayload,
+} from '../src/services/api/voiceDirections';
 import { getServerClockOffsetMs, resetServerClock } from '../src/services/api/serverClock';
 import {
   AUTH_REJECTION_FLASH_MS,
@@ -2167,5 +2170,234 @@ describe('voice walking directions APIs & payload normalization', () => {
     expect(idleFetch).not.toHaveBeenCalled();
 
     authSpy.mockRestore();
+  });
+
+  it('retains voice directions across transient 204 during active directions speech and clears on turn/state changes', () => {
+    const nowMs = Date.parse('2026-12-18T03:00:20.000Z');
+    const route = normalizeVoiceDirectionsPayload(
+      {
+        status: 'FOUND',
+        interactionId: 'int-dir-1',
+        mapId: 'map-orth',
+        endpointId: 'ep-orth',
+        destination: 'phòng chỉnh hình',
+        totalDistanceCm: 331,
+        steps: [
+          { direction: 'RIGHT', distanceCm: 138 },
+          { direction: 'LEFT', distanceCm: 193 },
+        ],
+        pathPoints: [
+          { xM: 2.17, yM: -5.03 },
+          { xM: 0.65, yM: -2.33 },
+        ],
+        updatedAt: '2026-12-18T03:00:17.000Z',
+        expiresAt: '2026-12-18T03:02:17.000Z',
+      },
+      null,
+      nowMs,
+    )!;
+    expect(route).not.toBeNull();
+
+    // 1. Transient 204 while interaction is ACTIVE on same command anchor (null or earlier non-directions turn cmd-0)
+    expect(
+      canRetainVoiceDirectionsOnEmpty({
+        route,
+        activeVoice: {
+          voiceInteractionId: 'int-dir-1',
+          status: 'ACTIVE',
+          latestCommandId: null,
+          lastIntentCode: null,
+        },
+        anchorCommandId: null,
+        robotStatus: 'IDLE',
+        activeJobId: null,
+        activeMapId: 'map-orth',
+        isNavigationActive: false,
+        dismissedRouteKey: null,
+        nowMs,
+      }),
+    ).toBe(true);
+
+    expect(
+      canRetainVoiceDirectionsOnEmpty({
+        route,
+        activeVoice: {
+          voiceInteractionId: 'int-dir-1',
+          status: 'ACTIVE',
+          latestCommandId: 'cmd-0',
+          lastIntentCode: 'DIRECTIONS_UNAVAILABLE',
+        },
+        anchorCommandId: 'cmd-0',
+        robotStatus: 'IDLE',
+        activeJobId: null,
+        activeMapId: 'map-orth',
+        nowMs,
+      }),
+    ).toBe(true);
+
+    // 2. Retains after Pi finishes speaking and posts cmd-1 with DIRECTIONS_REQUEST or DIRECTIONS_REPEAT
+    for (const intentCode of ['DIRECTIONS_REQUEST', 'DIRECTIONS_REPEAT']) {
+      expect(
+        canRetainVoiceDirectionsOnEmpty({
+          route,
+          activeVoice: {
+            voiceInteractionId: 'int-dir-1',
+            status: 'ACTIVE',
+            latestCommandId: 'cmd-1',
+            lastIntentCode: intentCode,
+          },
+          anchorCommandId: 'cmd-0',
+          robotStatus: 'IDLE',
+          activeJobId: null,
+          activeMapId: 'map-orth',
+          nowMs,
+        }),
+      ).toBe(true);
+    }
+
+    // 3. Clears immediately when interaction closes or is missing or switched
+    for (const voiceCase of [
+      null,
+      { voiceInteractionId: 'int-dir-1', status: 'COMPLETED', latestCommandId: 'cmd-1', lastIntentCode: 'DIRECTIONS_REQUEST' },
+      { voiceInteractionId: 'int-other', status: 'ACTIVE', latestCommandId: 'cmd-1', lastIntentCode: 'DIRECTIONS_REQUEST' },
+    ]) {
+      expect(
+        canRetainVoiceDirectionsOnEmpty({
+          route,
+          activeVoice: voiceCase,
+          anchorCommandId: null,
+          robotStatus: 'IDLE',
+          activeJobId: null,
+          activeMapId: 'map-orth',
+          nowMs,
+        }),
+      ).toBe(false);
+    }
+
+    // 4. Clears immediately when a newer command has a non-directions intent
+    for (const nextIntent of ['DIRECTIONS_UNDERSTOOD', 'FAREWELL', 'ESCORT_OFFER', 'UNKNOWN', 'DIRECTIONS_UNAVAILABLE']) {
+      expect(
+        canRetainVoiceDirectionsOnEmpty({
+          route,
+          activeVoice: {
+            voiceInteractionId: 'int-dir-1',
+            status: 'ACTIVE',
+            latestCommandId: 'cmd-2',
+            lastIntentCode: nextIntent,
+          },
+          anchorCommandId: 'cmd-1',
+          robotStatus: 'IDLE',
+          activeJobId: null,
+          activeMapId: 'map-orth',
+          nowMs,
+        }),
+      ).toBe(false);
+    }
+
+    // 5. Clears on BUSY/OFFLINE status, activeJobId, navigation activation, map switch, expiry, dismissal, or null interactionId
+    expect(
+      canRetainVoiceDirectionsOnEmpty({
+        route,
+        activeVoice: { voiceInteractionId: 'int-dir-1', status: 'ACTIVE', latestCommandId: null, lastIntentCode: null },
+        anchorCommandId: null,
+        robotStatus: 'BUSY',
+        activeJobId: null,
+        activeMapId: 'map-orth',
+        nowMs,
+      }),
+    ).toBe(false);
+
+    expect(
+      canRetainVoiceDirectionsOnEmpty({
+        route,
+        activeVoice: { voiceInteractionId: 'int-dir-1', status: 'ACTIVE', latestCommandId: null, lastIntentCode: null },
+        anchorCommandId: null,
+        robotStatus: 'OFFLINE',
+        activeJobId: null,
+        activeMapId: 'map-orth',
+        nowMs,
+      }),
+    ).toBe(false);
+
+    expect(
+      canRetainVoiceDirectionsOnEmpty({
+        route,
+        activeVoice: { voiceInteractionId: 'int-dir-1', status: 'ACTIVE', latestCommandId: null, lastIntentCode: null },
+        anchorCommandId: null,
+        robotStatus: 'IDLE',
+        activeJobId: 'job-1',
+        activeMapId: 'map-orth',
+        nowMs,
+      }),
+    ).toBe(false);
+
+    expect(
+      canRetainVoiceDirectionsOnEmpty({
+        route,
+        activeVoice: { voiceInteractionId: 'int-dir-1', status: 'ACTIVE', latestCommandId: null, lastIntentCode: null },
+        anchorCommandId: null,
+        robotStatus: 'IDLE',
+        activeJobId: null,
+        activeMapId: 'map-orth',
+        isNavigationActive: true,
+        nowMs,
+      }),
+    ).toBe(false);
+
+    expect(
+      canRetainVoiceDirectionsOnEmpty({
+        route,
+        activeVoice: { voiceInteractionId: 'int-dir-1', status: 'ACTIVE', latestCommandId: null, lastIntentCode: null },
+        anchorCommandId: null,
+        robotStatus: 'IDLE',
+        activeJobId: null,
+        activeMapId: 'map-other',
+        nowMs,
+      }),
+    ).toBe(false);
+
+    expect(
+      canRetainVoiceDirectionsOnEmpty({
+        route,
+        activeVoice: { voiceInteractionId: 'int-dir-1', status: 'ACTIVE', latestCommandId: null, lastIntentCode: null },
+        anchorCommandId: null,
+        robotStatus: 'IDLE',
+        activeJobId: null,
+        activeMapId: 'map-orth',
+        nowMs: Date.parse('2026-12-18T03:02:18.000Z'),
+      }),
+    ).toBe(false);
+
+    expect(
+      canRetainVoiceDirectionsOnEmpty({
+        route,
+        activeVoice: { voiceInteractionId: 'int-dir-1', status: 'ACTIVE', latestCommandId: null, lastIntentCode: null },
+        anchorCommandId: null,
+        robotStatus: 'IDLE',
+        activeJobId: null,
+        activeMapId: 'map-orth',
+        dismissedRouteKey: route.routeKey,
+        nowMs,
+      }),
+    ).toBe(false);
+
+    expect(
+      canRetainVoiceDirectionsOnEmpty({
+        route: { ...route, interactionId: null },
+        activeVoice: { voiceInteractionId: 'int-dir-1', status: 'ACTIVE', latestCommandId: null, lastIntentCode: null },
+        anchorCommandId: null,
+        robotStatus: 'IDLE',
+        activeJobId: null,
+        activeMapId: 'map-orth',
+        nowMs,
+      }),
+    ).toBe(false);
+
+    // 6. Verify PatientHubScreen integrates the retention guard in both the poller and reactive cleanup
+    const hubPath = path.resolve(process.cwd(), 'src/features/patient/PatientHubScreen.tsx');
+    const hubSrc = fs.readFileSync(hubPath, 'utf8');
+    expect(hubSrc.match(/canRetainVoiceDirectionsOnEmpty\(/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(hubSrc).toContain('voiceDirectionsRetainedOnEmpty');
+    expect(hubSrc).toContain('voiceDirectionsAnchorCommandIdRef');
   });
 });

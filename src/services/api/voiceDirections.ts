@@ -382,3 +382,80 @@ export function normalizeVoiceDirectionsPayload(
     expiresAt,
   };
 }
+
+const ACTIVE_VOICE_DIRECTIONS_INTENTS = new Set([
+  'DIRECTIONS_REQUEST',
+  'DIRECTIONS_REPEAT',
+]);
+
+export interface VoiceDirectionsRetentionContext {
+  route: VoiceWalkingDirections | null;
+  activeVoice: {
+    voiceInteractionId?: string | null;
+    status?: string | null;
+    latestCommandId?: string | null;
+    lastIntentCode?: string | null;
+  } | null;
+  anchorCommandId: string | null;
+  robotStatus?: string | null;
+  activeJobId?: string | null;
+  activeMapId?: string | null;
+  isNavigationActive?: boolean;
+  dismissedRouteKey?: string | null;
+  nowMs?: number;
+}
+
+/**
+ * Giữ tuyến chỉ đường tại chỗ đang hiển thị trên tablet nếu BE trả 204 do dao động
+ * định vị thoáng qua lúc robot đang đọc loa, nhưng tắt ngay khi đổi lượt/kết thúc phiên.
+ */
+export function canRetainVoiceDirectionsOnEmpty(
+  ctx: VoiceDirectionsRetentionContext,
+): boolean {
+  if (!ctx.route || ctx.isNavigationActive === true) {
+    return false;
+  }
+  if (ctx.dismissedRouteKey && ctx.dismissedRouteKey === ctx.route.routeKey) {
+    return false;
+  }
+  const statusUpper =
+    typeof ctx.robotStatus === 'string' ? ctx.robotStatus.trim().toUpperCase() : '';
+  if (statusUpper && statusUpper !== 'IDLE') {
+    return false;
+  }
+  if (typeof ctx.activeJobId === 'string' && ctx.activeJobId.trim().length > 0) {
+    return false;
+  }
+  const nowMs = ctx.nowMs ?? getServerNowMs();
+  if (ctx.route.expiresAt) {
+    const expMs = Date.parse(ctx.route.expiresAt);
+    if (Number.isFinite(expMs) && expMs <= nowMs) {
+      return false;
+    }
+  }
+  if (
+    ctx.route.mapId &&
+    typeof ctx.activeMapId === 'string' &&
+    ctx.activeMapId.trim().length > 0 &&
+    ctx.route.mapId.toLowerCase() !== ctx.activeMapId.trim().toLowerCase()
+  ) {
+    return false;
+  }
+  if (!ctx.activeVoice || ctx.activeVoice.status?.trim().toUpperCase() !== 'ACTIVE') {
+    return false;
+  }
+  const routeIntId = ctx.route.interactionId?.trim().toLowerCase() ?? '';
+  const activeIntId = ctx.activeVoice.voiceInteractionId?.trim().toLowerCase() ?? '';
+  if (!routeIntId || !activeIntId || routeIntId !== activeIntId) {
+    return false;
+  }
+  const latestCmd = ctx.activeVoice.latestCommandId?.trim() || null;
+  const anchorCmd = ctx.anchorCommandId?.trim() || null;
+  if (latestCmd && latestCmd !== anchorCmd) {
+    const intentUpper = ctx.activeVoice.lastIntentCode?.trim().toUpperCase() ?? '';
+    if (!ACTIVE_VOICE_DIRECTIONS_INTENTS.has(intentUpper)) {
+      return false;
+    }
+  }
+  return true;
+}
