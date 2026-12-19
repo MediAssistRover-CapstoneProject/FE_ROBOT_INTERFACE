@@ -26,6 +26,7 @@ import { API_BASE_URL } from '../../services/api/config';
 import { RobotBatteryBadge } from '../RobotBatteryBadge';
 import { NavigationGuidanceBanner } from './NavigationGuidanceBanner';
 import {
+  computeIsotropicFittedBox,
   computeMapScaleBar,
   computeOrthogonalSnappedRotationDeg,
   createOrthogonalAxisSnapper,
@@ -736,36 +737,22 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
       yMax = pixelHeight * 0.42;
     }
 
-    // Lề gọn cân đối để sơ đồ phủ tối đa diện tích khung hiển thị
+    // Lề gọn đồng đều theo cả 2 trục để giữ đúng tỉ lệ thật 1:1 của bản đồ
     const rawSpanX = Math.max(10, xMax - xMin);
     const rawSpanY = Math.max(10, yMax - yMin);
-    const padX = Math.max(3, rawSpanX * 0.032);
-    const padY = Math.max(3, rawSpanY * 0.032);
-    xMin -= padX;
-    xMax += padX;
-    yMin -= padY;
-    yMax += padY;
+    const pad = Math.max(3, Math.max(rawSpanX, rawSpanY) * 0.032);
+    xMin -= pad;
+    xMax += pad;
+    yMin -= pad;
+    yMax += pad;
 
-    const baseViewWidth = Math.max(10, xMax - xMin);
-    const baseViewHeight = Math.max(10, yMax - yMin);
-    const naturalAspect = baseViewWidth / baseViewHeight;
-    const availW = viewportSize && viewportSize.width > 12 ? viewportSize.width - 8 : 0;
-    const availH = viewportSize && viewportSize.height > 12 ? viewportSize.height - 8 : 0;
-    const containerAspect = availW > 0 && availH > 0 ? availW / availH : naturalAspect;
-
-    // Mở rộng chiều ngang sơ đồ vector theo khung landscape tablet để tận dụng khoảng trống hai bên
-    const stretchX =
-      hasPresentation && containerAspect > naturalAspect
-        ? Math.min(1.65, Math.max(1, containerAspect / naturalAspect))
-        : 1;
-
-    const viewWidth = baseViewWidth * stretchX;
-    const viewHeight = baseViewHeight;
+    const viewWidth = Math.max(10, xMax - xMin);
+    const viewHeight = Math.max(10, yMax - yMin);
 
     const toViewPixel = (point: MapPoint) => {
       const { rx, ry, rawU, rawV } = worldToRotatedCenter(point);
       return {
-        x: (rx - xMin) * stretchX,
+        x: rx - xMin,
         y: ry - yMin,
         rawU,
         rawV,
@@ -777,7 +764,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
       const sx = snapper.snapX(rx);
       const sy = snapper.snapY(ry);
       return {
-        x: (sx - xMin) * stretchX,
+        x: sx - xMin,
         y: sy - yMin,
         rawU,
         rawV,
@@ -786,10 +773,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
 
     const toViewHeadingRad = (yawRad: number) => {
       const safeYaw = Number.isFinite(yawRad) ? yawRad : 0;
-      const theta = -(safeYaw - originYaw) + rotationRad;
-      return stretchX === 1
-        ? theta
-        : Math.atan2(Math.sin(theta), stretchX * Math.cos(theta));
+      return -(safeYaw - originYaw) + rotationRad;
     };
 
     return {
@@ -801,8 +785,6 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
       originYaw,
       rotationDeg,
       rotationRad,
-      stretchX,
-      baseViewWidth,
       xMin,
       xMax,
       yMin,
@@ -824,7 +806,6 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
     presentationFeatures,
     validPlannedPath,
     validRobotPose,
-    viewportSize,
     visibleEndpoints,
     visibleZones,
   ]);
@@ -835,32 +816,30 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
 
   const viewWidth = geometry.viewWidth;
   const viewHeight = geometry.viewHeight;
-  const aspectRatio = viewWidth / viewHeight;
+  const symbolSpan = Math.max(viewWidth, viewHeight);
 
   const fittedBox = useMemo(() => {
-    if (!viewportSize || viewportSize.width <= 8 || viewportSize.height <= 8) {
+    if (!viewportSize) {
       return null;
     }
-    const availW = viewportSize.width - 8;
-    const availH = viewportSize.height - 8;
-    const containerAspect = availW / availH;
-    if (containerAspect > aspectRatio) {
-      const h = availH;
-      return { width: h * aspectRatio, height: h };
-    }
-    const w = availW;
-    return { width: w, height: w / aspectRatio };
-  }, [aspectRatio, viewportSize]);
+    return computeIsotropicFittedBox({
+      viewportWidth: viewportSize.width,
+      viewportHeight: viewportSize.height,
+      viewWidth,
+      viewHeight,
+      paddingPx: 8,
+    });
+  }, [viewHeight, viewWidth, viewportSize]);
 
   const scaleBar = useMemo(() => {
     if (!fittedBox) return null;
     return computeMapScaleBar({
       resolutionMPerPixel: geometry.resolution,
-      viewWidth: geometry.baseViewWidth,
+      viewWidth: geometry.viewWidth,
       canvasWidthPx: fittedBox.width,
-      maxWidthPx: 76,
+      maxWidthPx: 68,
     });
-  }, [fittedBox, geometry.baseViewWidth, geometry.resolution]);
+  }, [fittedBox, geometry.resolution, geometry.viewWidth]);
 
   const imageWidthPct = (geometry.pixelWidth / viewWidth) * 100;
   const imageHeightPct = (geometry.pixelHeight / viewHeight) * 100;
@@ -929,7 +908,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                 <View
                   style={[
                     styles.scaleBracket,
-                    { width: Math.min(48, Math.max(26, scaleBar.widthPx * 0.72)), borderColor: hudTextColor },
+                    { width: scaleBar.widthPx, borderColor: hudTextColor },
                   ]}
                 />
               </View>
@@ -1440,14 +1419,14 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                 {!hasPresentation &&
                   visibleEndpoints.map((ep, idx) => {
                     const p = geometry.toViewPixel({ x: Number(ep.xM), y: Number(ep.yM) });
-                    const epR = Math.max(2.2, viewWidth / 76);
+                    const epR = Math.max(2.2, symbolSpan / 76);
                     const isEpSelected = Boolean(
                       selectedEndpointId &&
                         (selectedEndpointId === ep.endpointId ||
                           selectedEndpointId.toLowerCase() === (ep.endpointCode || '').toLowerCase())
                     );
                     const epLabel = (ep.endpointName || ep.endpointCode || '').trim();
-                    const epFont = Math.max(3.6, viewWidth / 46);
+                    const epFont = Math.max(3.6, symbolSpan / 46);
                     return (
                       <G
                         key={ep.endpointId || ep.endpointCode || `ep-${idx}`}
@@ -1461,7 +1440,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                           r={isEpSelected ? epR * 1.45 : epR}
                           fill={isEpSelected ? '#2563EB' : '#0284C7'}
                           stroke="#FFFFFF"
-                          strokeWidth={Math.max(0.8, viewWidth / 150)}
+                          strokeWidth={Math.max(0.8, symbolSpan / 150)}
                         />
                         {epLabel ? (
                           <G pointerEvents="none">
@@ -1472,7 +1451,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                               fontWeight="700"
                               fill={isDark ? '#0F172A' : '#FFFFFF'}
                               stroke={isDark ? '#0F172A' : '#FFFFFF'}
-                              strokeWidth={Math.max(1.6, viewWidth / 100)}
+                              strokeWidth={Math.max(1.6, symbolSpan / 100)}
                               strokeLinejoin="round"
                               textAnchor="middle"
                             >
@@ -1509,7 +1488,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                   const speedSuffix =
                     zone.zoneType === 'SPEED' && speedVal ? ` (${speedVal} m/s)` : '';
                   const zoneLabel = `${(zone.zoneName || zone.zoneCode || '').trim()}${speedSuffix}`;
-                  const zoneFontSize = Math.max(3.6, viewWidth / 44);
+                  const zoneFontSize = Math.max(3.6, symbolSpan / 44);
 
                   return (
                     <G
@@ -1524,7 +1503,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                         points={pointsText}
                         fill={fillStyle}
                         stroke={strokeColor}
-                        strokeWidth={Math.max(0.9, viewWidth / 160)}
+                        strokeWidth={Math.max(0.9, symbolSpan / 160)}
                         strokeLinejoin="round"
                       />
                       {firstPt && zoneLabel ? (
@@ -1536,7 +1515,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                             fontWeight="700"
                             fill={isDark ? '#0F172A' : '#FFFFFF'}
                             stroke={isDark ? '#0F172A' : '#FFFFFF'}
-                            strokeWidth={Math.max(1.6, viewWidth / 110)}
+                            strokeWidth={Math.max(1.6, symbolSpan / 110)}
                             strokeLinejoin="round"
                           >
                             {zoneLabel}
@@ -1610,8 +1589,8 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                     destEndpoint?.endpointCode ||
                     ''
                   ).trim();
-                  const destFontSize = Math.max(4.0, viewWidth / 42);
-                  const destPinRadius = Math.max(3.2, viewWidth / 46);
+                  const destFontSize = Math.max(4.0, symbolSpan / 42);
+                  const destPinRadius = Math.max(3.2, symbolSpan / 46);
                   const destBadgePadX = destFontSize * 0.7;
                   const destBadgeW = Math.max(
                     destFontSize * 4.5,
@@ -1626,7 +1605,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                     guidance.direction !== 'STRAIGHT'
                       ? geometry.toViewPixel({ x: guidance.turn.xM, y: guidance.turn.yM })
                       : null;
-                  const turnBadgeRadius = Math.max(4.8, viewWidth / 30);
+                  const turnBadgeRadius = Math.max(4.8, symbolSpan / 30);
 
                   return (
                     <G>
@@ -1637,7 +1616,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                             points={completedPoly}
                             fill="none"
                             stroke={isDark ? '#0F172A' : '#FFFFFF'}
-                            strokeWidth={Math.max(4.0, viewWidth / 34)}
+                            strokeWidth={Math.max(4.0, symbolSpan / 34)}
                             strokeLinecap="round"
                             strokeLinejoin="round"
                           />
@@ -1645,7 +1624,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                             points={completedPoly}
                             fill="none"
                             stroke={isDark ? '#475569' : '#A8BDD6'}
-                            strokeWidth={Math.max(2.3, viewWidth / 54)}
+                            strokeWidth={Math.max(2.3, symbolSpan / 54)}
                             strokeLinecap="round"
                             strokeLinejoin="round"
                           />
@@ -1657,7 +1636,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                         points={upcomingPoly}
                         fill="none"
                         stroke={isDark ? 'rgba(56, 189, 248, 0.28)' : 'rgba(37, 99, 235, 0.20)'}
-                        strokeWidth={Math.max(6.2, viewWidth / 22)}
+                        strokeWidth={Math.max(6.2, symbolSpan / 22)}
                         strokeLinecap="round"
                         strokeLinejoin="round"
                       />
@@ -1665,7 +1644,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                         points={upcomingPoly}
                         fill="none"
                         stroke={isDark ? '#0F172A' : '#FFFFFF'}
-                        strokeWidth={Math.max(4.4, viewWidth / 30)}
+                        strokeWidth={Math.max(4.4, symbolSpan / 30)}
                         strokeLinecap="round"
                         strokeLinejoin="round"
                       />
@@ -1673,7 +1652,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                         points={upcomingPoly}
                         fill="none"
                         stroke={isDark ? '#38BDF8' : '#2563EB'}
-                        strokeWidth={Math.max(2.7, viewWidth / 46)}
+                        strokeWidth={Math.max(2.7, symbolSpan / 46)}
                         strokeLinecap="round"
                         strokeLinejoin="round"
                       />
@@ -1681,8 +1660,8 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                         points={upcomingPoly}
                         fill="none"
                         stroke="#DBEAFE"
-                        strokeWidth={Math.max(1.0, viewWidth / 115)}
-                        strokeDasharray={`${Math.max(2.2, viewWidth / 65)},${Math.max(4.2, viewWidth / 36)}`}
+                        strokeWidth={Math.max(1.0, symbolSpan / 115)}
+                        strokeDasharray={`${Math.max(2.2, symbolSpan / 65)},${Math.max(4.2, symbolSpan / 36)}`}
                         strokeLinecap="round"
                       />
 
@@ -1701,7 +1680,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                             r={destPinRadius}
                             fill="#DC2626"
                             stroke="#FFFFFF"
-                            strokeWidth={Math.max(1.3, viewWidth / 110)}
+                            strokeWidth={Math.max(1.3, symbolSpan / 110)}
                           />
                           <Circle
                             cx={endPixel.x}
@@ -1720,7 +1699,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                                 ry={destBadgeH / 2}
                                 fill="#DC2626"
                                 stroke="#FFFFFF"
-                                strokeWidth={Math.max(0.8, viewWidth / 160)}
+                                strokeWidth={Math.max(0.8, symbolSpan / 160)}
                               />
                               <SvgText
                                 x={endPixel.x}
@@ -1752,7 +1731,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                             r={turnBadgeRadius}
                             fill="#0369A1"
                             stroke="#FFFFFF"
-                            strokeWidth={Math.max(1.3, viewWidth / 110)}
+                            strokeWidth={Math.max(1.3, symbolSpan / 110)}
                           />
                           <SvgText
                             x={turnPixel.x}
@@ -1777,7 +1756,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                     y: markerRobotPose.yM,
                   });
                   const angleDeg = (geometry.toViewHeadingRad(markerRobotPose.yawRad) * 180) / Math.PI;
-                  const s = Math.max(5.5, viewWidth / 28);
+                  const s = Math.max(5.5, symbolSpan / 28);
                   const bodyL = s * 2.15;
                   const bodyW = s * 1.48;
                   const cornerR = bodyW * 0.28;

@@ -498,3 +498,50 @@ export function computeMapScaleBar(params: {
     widthPx: Math.round(bestWidthPx),
   };
 }
+
+export interface FittedMapBox {
+  width: number;
+  height: number;
+}
+
+/**
+ * Fits a map viewBox strictly isotropically inside a viewport (1:1 aspect ratio,
+ * identical horizontal and vertical screen px per map unit).
+ */
+export function computeIsotropicFittedBox(params: {
+  viewportWidth: number;
+  viewportHeight: number;
+  viewWidth: number;
+  viewHeight: number;
+  paddingPx?: number;
+}): FittedMapBox | null {
+  const paddingPx = params.paddingPx ?? 8;
+  if (
+    !Number.isFinite(params.viewportWidth) ||
+    !Number.isFinite(params.viewportHeight) ||
+    !Number.isFinite(params.viewWidth) ||
+    !Number.isFinite(params.viewHeight) ||
+    !Number.isFinite(paddingPx) ||
+    paddingPx < 0 ||
+    params.viewWidth <= 0 ||
+    params.viewHeight <= 0
+  ) {
+    return null;
+  }
+
+  const availW = params.viewportWidth - paddingPx;
+  const availH = params.viewportHeight - paddingPx;
+  if (availW <= 0 || availH <= 0) {
+    return null;
+  }
+
+  const scale = Math.min(availW / params.viewWidth, availH / params.viewHeight);
+  if (!Number.isFinite(scale) || scale <= 0) {
+    return null;
+  }
+
+  return {
+    width: params.viewWidth * scale,
+    height: params.viewHeight * scale,
+  };
+}

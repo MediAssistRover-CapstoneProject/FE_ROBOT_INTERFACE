@@ -1,5 +1,8 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  computeIsotropicFittedBox,
   computeMapScaleBar,
   computeOrthogonalSnappedRotationDeg,
   createOrthogonalAxisSnapper,
@@ -211,5 +214,67 @@ describe('mapPalette clinical hospital wayfinding helpers', () => {
         canvasWidthPx: 600,
       }),
     ).toBeNull();
+  });
+
+  it('fits map viewBox strictly isotropically without stretching on landscape or portrait viewports', () => {
+    // Near-square map (200 x 207) inside landscape tablet viewport (900 x 640, padding 8 -> 892 x 632)
+    const landscapeFit = computeIsotropicFittedBox({
+      viewportWidth: 900,
+      viewportHeight: 640,
+      viewWidth: 200,
+      viewHeight: 207,
+      paddingPx: 8,
+    });
+    expect(landscapeFit).not.toBeNull();
+    expect(landscapeFit!.height).toBeCloseTo(632, 6);
+    expect(landscapeFit!.width).toBeLessThan(892);
+    expect(landscapeFit!.width / 200).toBeCloseTo(landscapeFit!.height / 207, 6);
+
+    // Wide map (360 x 180) inside portrait viewport (480 x 800, padding 8 -> 472 x 792)
+    const portraitFit = computeIsotropicFittedBox({
+      viewportWidth: 480,
+      viewportHeight: 800,
+      viewWidth: 360,
+      viewHeight: 180,
+      paddingPx: 8,
+    });
+    expect(portraitFit).not.toBeNull();
+    expect(portraitFit!.width).toBeCloseTo(472, 6);
+    expect(portraitFit!.height).toBeCloseTo(236, 6);
+    expect(portraitFit!.width / 360).toBeCloseTo(portraitFit!.height / 180, 6);
+
+    expect(
+      computeIsotropicFittedBox({
+        viewportWidth: 8,
+        viewportHeight: 600,
+        viewWidth: 200,
+        viewHeight: 200,
+      }),
+    ).toBeNull();
+    expect(
+      computeIsotropicFittedBox({
+        viewportWidth: 900,
+        viewportHeight: 640,
+        viewWidth: 0,
+        viewHeight: 200,
+      }),
+    ).toBeNull();
+    expect(
+      computeIsotropicFittedBox({
+        viewportWidth: 900,
+        viewportHeight: 640,
+        viewWidth: 200,
+        viewHeight: -10,
+      }),
+    ).toBeNull();
+  });
+
+  it('guards BackendHospitalMap against reintroducing horizontal stretchX distortion', () => {
+    const mapSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/components/map/BackendHospitalMap.tsx'),
+      'utf8',
+    );
+    expect(mapSrc).toContain('computeIsotropicFittedBox');
+    expect(mapSrc).not.toContain('stretchX');
   });
 });
